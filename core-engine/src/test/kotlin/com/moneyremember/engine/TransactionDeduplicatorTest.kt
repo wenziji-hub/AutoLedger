@@ -159,4 +159,56 @@ class TransactionDeduplicatorTest {
         )
         assertEquals("商务报销", customCat)
     }
+
+    @Test
+    fun `generic WeChat placeholder merchants always upgrade to real peer or merchant name on cross-source merge`() {
+        val cases = listOf(
+            Triple("微信转账收款", TransactionType.INCOME, "孙奇远"),
+            Triple("微信收款码收款", TransactionType.INCOME, "李明"),
+            Triple("微信红包", TransactionType.INCOME, "老王的红包"),
+            Triple("微信转账退还", TransactionType.REFUND, "孙奇远"),
+            Triple("微信零钱支出", TransactionType.EXPENSE, "美宜佳便利店"),
+            Triple("微信零钱收款", TransactionType.INCOME, "张三")
+        )
+
+        for ((idx, triple) in cases.withIndex()) {
+            val (genericName, txType, realPeer) = triple
+            val existingGeneric = ExistingRecordSnapshot(
+                id = 500L + idx,
+                amountCents = 2500L,
+                type = txType,
+                platform = PaymentPlatform.WECHAT,
+                merchant = genericName,
+                accountHint = "微信零钱",
+                occurredAtMillis = baseTime,
+                sources = setOf(CaptureSource.OCR)
+            )
+            val incomingReal = ParsedTransaction(
+                amountCents = 2500L,
+                type = txType,
+                platform = PaymentPlatform.WECHAT,
+                captureSource = CaptureSource.ACCESSIBILITY,
+                merchant = realPeer,
+                accountHint = "微信零钱",
+                occurredAtMillis = baseTime + 3_000L
+            )
+
+            val upgrade = engine.evaluateDeduplication(incomingReal, listOf(existingGeneric))
+            assertTrue(upgrade is DeduplicationDecision.MergeWithExisting, "Expected merge for placeholder '$genericName'")
+            assertEquals(realPeer, (upgrade as DeduplicationDecision.MergeWithExisting).mergedMerchant)
+
+            // Reverse order: existing real peer must NEVER be downgraded to generic placeholder!
+            val existingReal = existingGeneric.copy(
+                merchant = realPeer,
+                sources = setOf(CaptureSource.ACCESSIBILITY)
+            )
+            val incomingGeneric = incomingReal.copy(
+                merchant = genericName,
+                captureSource = CaptureSource.BILL_IMPORT
+            )
+            val keepReal = engine.evaluateDeduplication(incomingGeneric, listOf(existingReal))
+            assertTrue(keepReal is DeduplicationDecision.MergeWithExisting)
+            assertEquals(realPeer, (keepReal as DeduplicationDecision.MergeWithExisting).mergedMerchant)
+        }
+    }
 }

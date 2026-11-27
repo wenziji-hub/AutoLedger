@@ -23,7 +23,8 @@ object WeChatNotificationParser {
     )
 
     private val refundKeywords = listOf(
-        "退款到账", "退款通知", "退款成功", "已退回", "退回零钱", "全额退款", "部分退款"
+        "退款到账", "退款通知", "退款成功", "已退回", "退回零钱", "全额退款", "部分退款",
+        "已退还", "已被退还", "转账退还", "过期退还", "红包退款", "退款金额"
     )
 
     // Checked BEFORE expenseKeywords so "微信支付: 微信支付收款0.01元" / "微信支付: 收款10.00元" ALWAYS classifies as INCOME!
@@ -65,6 +66,7 @@ object WeChatNotificationParser {
             combined.contains("零钱通") ||
             combined.contains("零钱提现") ||
             combined.contains("退款") ||
+            combined.contains("退还") ||
             combined.contains("已存入零钱") ||
             combined.contains("转账")
     }
@@ -76,33 +78,52 @@ object WeChatNotificationParser {
         val subText = event.subText.trim()
 
         // When WeChat bundles multiple notifications into lines ("line1\nline2"), scan newest/matching lines first
-        val candidateLines = buildList {
-            val splitLines = content.lines().map { it.trim() }.filter { it.isNotEmpty() }
-            if (splitLines.size > 1) {
-                // Reverse so the newest bundled notification line is evaluated first
-                addAll(splitLines.asReversed().map { "$title $it" })
+        val splitLines = content.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        if (splitLines.size > 1) {
+            for (line in splitLines.asReversed()) {
+                parseSingleText(title, line, "$title $line", event.timestampMillis)?.let { return it }
             }
-            add(listOf(title, content, subText).filter { it.isNotEmpty() }.joinToString(" "))
         }
-
-        for (candidate in candidateLines) {
-            parseSingleText(title, candidate, event.timestampMillis)?.let { return it }
-        }
-        return null
+        val fullCombined = listOf(title, content, subText).filter { it.isNotEmpty() }.joinToString(" ")
+        return parseSingleText(title, content, fullCombined, event.timestampMillis)
     }
 
-    private fun parseSingleText(title: String, combined: String, timestampMillis: Long): ParsedTransaction? {
+    private fun parseSingleText(
+        title: String,
+        rawLine: String,
+        combined: String,
+        timestampMillis: Long
+    ): ParsedTransaction? {
         if (combined.isBlank()) return null
         if (ignoreKeywords.any { combined.contains(it) }) return null
 
         // Strip WeChat multi-message count prefix like "[2条]" before checking
         val normalized = combined.replace(Regex("""^\[\d+条]\s*"""), "").trim()
+        val strippedLine = rawLine.replace(Regex("""^\[\d+条]\s*"""), "").trim()
 
-        val isPayRelated = title.contains("微信支付") ||
+        // Guard 0: Reject casual friend/group chat notifications talking about money
+        // (e.g. "孙奇远: 我今天收款了50元", "同事群 | 张三: 我已支付25元")!
+        // Real WeChat payment notifications come from official service accounts or in-app Toasts.
+        val isOfficialTitle = title.contains("微信支付") ||
             title.contains("微信收款") ||
             title.contains("服务通知") ||
             title.contains("收款助手") ||
             title.contains("收款商业版") ||
+            title == "应用内通知"
+        val hasOfficialPrefix = strippedLine.startsWith("微信支付") ||
+            strippedLine.startsWith("微信收款") ||
+            strippedLine.startsWith("收款助手") ||
+            strippedLine.startsWith("收款商业版") ||
+            strippedLine.startsWith("服务通知")
+        val isBundledGenericTitle = title.isBlank() || title == "微信"
+        val isPersonalChatMessage = !isOfficialTitle && !hasOfficialPrefix && (
+            !isBundledGenericTitle ||
+                Regex("""^[^:：\n]{1,28}\s*[:：]""").containsMatchIn(strippedLine)
+            )
+        if (isPersonalChatMessage) return null
+
+        val isPayRelated = isOfficialTitle ||
+            hasOfficialPrefix ||
             normalized.contains("微信支付") ||
             normalized.contains("微信收款") ||
             normalized.contains("收款") ||
@@ -113,6 +134,7 @@ object WeChatNotificationParser {
             normalized.contains("零钱通") ||
             normalized.contains("零钱提现") ||
             normalized.contains("退款") ||
+            normalized.contains("退还") ||
             normalized.contains("已存入零钱") ||
             normalized.contains("向你转账") ||
             normalized.contains("收到转账") ||
@@ -120,8 +142,10 @@ object WeChatNotificationParser {
 
         if (!isPayRelated) return null
 
-        // Reject raw unaccepted transfer chat messages like "张三: [转账]请你确认收钱"
-        if (normalized.contains("请你确认收钱") || normalized.contains("待确认收款") || normalized.contains("待你收款")) {
+        // Reject raw unaccepted transfer chat messages OR when YOU returned someone else's transfer
+        if (normalized.contains("请你确认收钱") || normalized.contains("待确认收款") || normalized.contains("待你收款") ||
+            normalized.contains("你已退还") || normalized.contains("已退还给")
+        ) {
             return null
         }
 
@@ -228,7 +252,11 @@ object WeChatNotificationParser {
                     else -> "微信收款"
                 }
             }
-            TransactionType.REFUND -> "微信退款"
+            TransactionType.REFUND -> when {
+                combined.contains("红包") -> "微信红包退款"
+                combined.contains("转账") -> "微信转账退还"
+                else -> "微信退款"
+            }
             TransactionType.TRANSFER -> {
                 when {
                     combined.contains("提现") -> "微信零钱提现"
@@ -253,7 +281,7 @@ object WeChatNotificationParser {
             text.contains("零钱通") -> "微信零钱通"
             text.contains("分付") -> "微信分付"
             text.contains("亲属卡") -> "微信亲属卡"
-            text.contains("零钱") || type == TransactionType.INCOME -> "微信零钱"
+            text.contains("零钱") || type == TransactionType.INCOME || type == TransactionType.REFUND -> "微信零钱"
             else -> "微信支付"
         }
     }

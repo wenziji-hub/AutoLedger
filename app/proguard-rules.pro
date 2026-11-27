@@ -8,3 +8,14 @@
 # Keep zip4j encrypted bill archive extractor
 -keep class net.lingala.zip4j.** { *; }
 -dontwarn net.lingala.zip4j.**
+
+# Keep ML Kit offline Chinese OCR and native JNI bindings
+-keep class com.google.mlkit.** { *; }
+-keep class com.google.android.gms.internal.** { *; }
+-keep class com.google.android.libraries.vision.** { *; }
+-keepclasseswithmembernames class * {
+    native <methods>;
+}
+-dontwarn com.google.mlkit.**
+-dontwarn com.google.android.gms.**
+-dontwarn com.google.android.libraries.vision.**

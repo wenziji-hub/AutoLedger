@@ -46,7 +46,9 @@ class WeChatPayServiceCardTracker(
         val t = title.trim()
         val c = content.trim()
         val isServiceAccount = t.contains("微信支付") || t.contains("微信收款") || t.contains("收款助手") ||
-            c.contains("微信支付凭证") || c.contains("收款到账") || c.contains("扣费凭证") || c.contains("退款")
+            c.contains("微信支付凭证") || c.contains("收款到账") || c.contains("扣费凭证") ||
+            c.contains("退款到账") || c.contains("退款通知") || c.contains("微信红包退款") ||
+            c.contains("转账退还") || c.contains("过期退还")
         if (!isServiceAccount) return false
         armedServiceNotifAtMillis = timestampMillis
         return true
@@ -77,9 +79,10 @@ class WeChatPayServiceCardTracker(
             val cardKey = buildCardKey(card, parsed.amountCents, parsed.merchant)
             if (cardKey in seenCardKeys) continue
 
-            // Safety gate: only emit if card time divider is fresh (<= 20 min ago), OR notification armed, OR arrived live!
+            // Safety gate: only emit if card time divider is explicitly fresh (<= 20 min ago),
+            // OR notification armed / card arrived live at the bottom (never blindly emit old undated scrolled cards!)
             val dividerMillis = parseTodayDividerMillis(card.timeDividerAbove, now, zoneId)
-            val isFreshTime = dividerMillis == null || abs(now - dividerMillis) <= FRESH_CARD_WINDOW_MS
+            val isFreshTime = dividerMillis != null && abs(now - dividerMillis) <= FRESH_CARD_WINDOW_MS
             val isBottomCard = (card === recentCards.last())
 
             if (isFreshTime || (isBottomCard && (brandNewBottomArrived || notifArmedRecently))) {
@@ -130,6 +133,8 @@ class WeChatPayServiceCardTracker(
 
         private val cardHeaderMarkers = listOf(
             "微信支付凭证",
+            "支付成功通知",
+            "付款成功通知",
             "收款到账通知",
             "二维码收款到账通知",
             "微信支付收款通知",
@@ -140,15 +145,24 @@ class WeChatPayServiceCardTracker(
             "扣款通知",
             "自动扣费通知",
             "免密支付通知",
+            "委托代扣通知",
+            "先享后付扣费通知",
             "乘车扣费通知",
-            "付款成功通知",
+            "亲属卡消费通知",
+            "亲属卡交易提醒",
             "退款到账通知",
             "全额退款通知",
+            "微信红包退款通知",
+            "红包退款通知",
+            "转账退还通知",
+            "转账过期退还通知",
+            "零钱退款通知",
             "退款通知",
             "零钱提现到账",
             "提现到账通知",
             "零钱通转入成功",
             "零钱通转出成功",
+            "零钱通收益到账",
             "信用卡还款到账"
         )
 
@@ -168,7 +182,10 @@ class WeChatPayServiceCardTracker(
             zoneId: ZoneId = ZoneId.systemDefault()
         ): ParsedTransaction? {
             val tokens = AccessibilityScreenParser.mergeSplitCurrencyTokens(
-                card.tokens.map { it.replace('\u00A0', ' ').trim() }.filter { it.isNotEmpty() }
+                card.tokens
+                    .flatMap { it.replace('\u00A0', ' ').split('\n') }
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
             )
             if (tokens.size < 2) return null
 
@@ -184,14 +201,18 @@ class WeChatPayServiceCardTracker(
             }
 
             val type = when {
-                title.contains("退款") || joined.contains("退款金额") || joined.contains("退回零钱") ->
+                title.contains("退款") || title.contains("退还") || joined.contains("退款金额") ||
+                    joined.contains("退还金额") || joined.contains("退回零钱") || joined.contains("过期退还") ->
                     TransactionType.REFUND
+                title.contains("收益") ->
+                    TransactionType.INCOME
                 title.contains("提现") || title.contains("零钱通转") || title.contains("信用卡还款") ->
                     TransactionType.TRANSFER
                 title.contains("收款") || title.contains("赞赏") || joined.contains("收款金额") ->
                     TransactionType.INCOME
                 title.contains("支付凭证") || title.contains("扣费") || title.contains("扣款") ||
-                    title.contains("付款") || title.contains("免密") || joined.contains("付款金额") ->
+                    title.contains("代扣") || title.contains("付款") || title.contains("支付成功") ||
+                    title.contains("免密") || title.contains("亲属卡") || joined.contains("付款金额") ->
                     TransactionType.EXPENSE
                 else -> return null
             }
@@ -203,16 +224,16 @@ class WeChatPayServiceCardTracker(
 
             val merchant = when (type) {
                 TransactionType.INCOME -> findCardField(tokens, listOf("付款方", "付款人", "来自", "付款方备注", "顾客"))
-                    ?: "微信收款码收款"
-                TransactionType.REFUND -> findCardField(tokens, listOf("退款商家", "商户名称", "收款方", "商品", "商品详情"))
-                    ?: "微信退款"
+                    ?: if (title.contains("收益")) "零钱通收益" else "微信收款码收款"
+                TransactionType.REFUND -> findCardField(tokens, listOf("退款商家", "商户名称", "退款原因", "收款方", "商品", "商品详情"))
+                    ?: if (title.contains("红包")) "微信红包退款" else if (title.contains("转账")) "微信转账退还" else "微信退款"
                 TransactionType.TRANSFER -> findCardField(tokens, listOf("提现银行", "收款银行", "转入账户", "说明"))
                     ?: title
                 TransactionType.EXPENSE -> findCardField(tokens, listOf("收款方", "商户名称", "商户全称", "扣费项目", "商品详情", "商品", "商家"))
                     ?: "微信支付"
             }
 
-            val note = findCardField(tokens, listOf("商品详情", "商品", "收款方备注", "付款方备注", "备注"))
+            val note = findCardField(tokens, listOf("商品详情", "商品", "退款原因", "收款方备注", "付款方备注", "备注"))
                 ?.takeIf { it != merchant }
                 .orEmpty()
 
@@ -237,7 +258,7 @@ class WeChatPayServiceCardTracker(
             // Prefer exact labeled amount fields, NEVER grabbing the "汇总 今日第N笔共计￥XX" total!
             val labeled = findCardField(
                 tokens,
-                listOf("付款金额", "支付金额", "收款金额", "扣费金额", "扣款金额", "退款金额", "提现金额", "金额")
+                listOf("付款金额", "支付金额", "收款金额", "扣费金额", "扣款金额", "退款金额", "退还金额", "提现金额", "金额")
             )
             if (labeled != null) {
                 AmountExtractor.extractStandaloneAmountCents(labeled)?.let { return it }
@@ -252,7 +273,9 @@ class WeChatPayServiceCardTracker(
                 ) {
                     continue
                 }
-                if (t.startsWith("¥") || t.startsWith("￥") || t.startsWith("-¥") || t.startsWith("+¥")) {
+                if (t.startsWith("¥") || t.startsWith("￥") || t.startsWith("-¥") || t.startsWith("+¥") ||
+                    t.startsWith("-￥") || t.startsWith("+￥")
+                ) {
                     AmountExtractor.extractStandaloneAmountCents(t)?.let { return it }
                 }
             }

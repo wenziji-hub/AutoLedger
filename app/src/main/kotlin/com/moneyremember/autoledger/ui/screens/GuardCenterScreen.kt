@@ -209,7 +209,7 @@ fun GuardCenterScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text("全自动防漏记账中心", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
                             Text(
-                                text = "纯无障碍聊天气泡状态机 + 通知监听 + 银行短信 + 零钱余额同步 + 官方账单对账（零 OCR 零误报）",
+                                text = "无障碍优先（转账/发收红包/退还/收付款/微信支付服务号/零钱明细）+ 加密支付页精准兜底 + 通知/短信去重",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -510,6 +510,12 @@ fun GuardCenterScreen(
                         }
                     }
 
+                    SettingToggleRow(
+                        title = "微信加密支付页精准兜底（扫码/付款码零钱必开）",
+                        subtitle = "仅在微信支付结果页无障碍节点为空时启用，自动裁剪顶部灵动岛，绝不扫描聊天窗",
+                        checked = settings.kindaFallbackOcrEnabled,
+                        onCheckedChange = { viewModel.toggleKindaFallbackOcr(it) }
+                    )
                     SettingToggleRow(
                         title = "银行短信兜底捕获",
                         subtitle = "与微信/支付宝跨源自动去重合并，并实时同步银行卡余额",

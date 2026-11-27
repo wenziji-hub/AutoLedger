@@ -1,0 +1,1240 @@
+package com.moneyremember.engine
+
+import com.moneyremember.engine.dedup.TransactionDeduplicator
+import com.moneyremember.engine.model.CaptureSource
+import com.moneyremember.engine.model.DeduplicationDecision
+import com.moneyremember.engine.model.ExistingRecordSnapshot
+import com.moneyremember.engine.model.PaymentPlatform
+import com.moneyremember.engine.model.RawAccessibilityEvent
+import com.moneyremember.engine.model.RawNotificationEvent
+import com.moneyremember.engine.model.TransactionType
+import com.moneyremember.engine.parser.AccessibilityScreenParser
+import com.moneyremember.engine.parser.ChatBubbleSide
+import com.moneyremember.engine.parser.ChatRedPacketBubble
+import com.moneyremember.engine.parser.ChatRoomTransferSnapshot
+import com.moneyremember.engine.parser.ChatTransferBubble
+import com.moneyremember.engine.parser.LauncherScreenMode
+import com.moneyremember.engine.parser.RedPacketBubbleStatus
+import com.moneyremember.engine.parser.ScreenNodeInfo
+import com.moneyremember.engine.parser.TransferBubbleStatus
+import com.moneyremember.engine.parser.WeChatChatTransferTracker
+import com.moneyremember.engine.parser.WeChatNotificationParser
+import com.moneyremember.engine.parser.WeChatPayServiceCard
+import com.moneyremember.engine.parser.WeChatPayServiceCardTracker
+import com.moneyremember.engine.parser.WeChatPayServiceSnapshot
+import com.moneyremember.engine.parser.WeChatPaymentDraftTracker
+import com.moneyremember.engine.parser.WeChatScreenLayoutExtractor
+import com.moneyremember.engine.parser.WeChatWalletDetailParser
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+import java.time.LocalDateTime
+import java.time.ZoneId
+
+class WeChatZeroWalletFullFlowTest {
+
+    private val engine = CaptureEngine()
+    private val zone = ZoneId.of("Asia/Shanghai")
+    private val baseMillis = LocalDateTime.of(2026, 11, 27, 18, 14, 50)
+        .atZone(zone)
+        .toInstant()
+        .toEpochMilli()
+
+    // =========================================================================
+    // 1. LauncherUI Classification & Layout Extraction (Root Cause #1 Fix!)
+    // =========================================================================
+
+    @Test
+    fun `LauncherUI main home tabs including WeChat Pay preview row is ignored as HOME_TABS`() {
+        val nodes = listOf(
+            ScreenNodeInfo("微信", 40, 120, 200, 190),
+            // Chat list preview row containing "微信支付凭证" must NOT trick classifier into PAY_SERVICE_CHAT!
+            ScreenNodeInfo("微信支付", 180, 320, 420, 380),
+            ScreenNodeInfo("微信支付凭证", 180, 390, 500, 440),
+            ScreenNodeInfo("孙奇远", 180, 520, 360, 580),
+            ScreenNodeInfo("[转账] 已被接收", 180, 590, 520, 640),
+            // Bottom 4 tabs
+            ScreenNodeInfo("微信", 60, 2240, 210, 2340),
+            ScreenNodeInfo("通讯录", 320, 2240, 480, 2340),
+            ScreenNodeInfo("发现", 600, 2240, 740, 2340),
+            ScreenNodeInfo("我", 870, 2240, 1000, 2340)
+        )
+
+        val classified = WeChatScreenLayoutExtractor.classifyWeChatChatOrLauncher(nodes, 1080, 2400)
+        assertEquals(LauncherScreenMode.HOME_TABS, classified.mode)
+    }
+
+    @Test
+    fun `LauncherUI hosting ChattingUIFragment detects friend chat, bottom bubble at 91 percent, and custom remark`() {
+        val nodes = listOf(
+            // Hidden background MainTabUI nodes (isVisibleToUser = false) must NOT block chat detection!
+            ScreenNodeInfo("通讯录", 320, 2240, 480, 2340, isVisibleToUser = false),
+            ScreenNodeInfo("发现", 600, 2240, 740, 2340, isVisibleToUser = false),
+            ScreenNodeInfo("我", 870, 2240, 1000, 2340, isVisibleToUser = false),
+
+            // Chat header
+            ScreenNodeInfo("返回", 16, 120, 110, 210),
+            ScreenNodeInfo("孙奇远", 140, 130, 320, 200),
+            ScreenNodeInfo("聊天信息", 960, 120, 1060, 210),
+
+            // Time divider
+            ScreenNodeInfo("下午6:14", 440, 1860, 640, 1910),
+
+            // Transfer bubble sitting at bottom 91.5% (bottom = 2195 > old buggy 0.90 * 2400 = 2160!)
+            // with custom remark "午饭钱" instead of "请收款"!
+            ScreenNodeInfo("孙奇远头像", 28, 1940, 148, 2060, isAvatar = true),
+            ScreenNodeInfo("￥28.50", 290, 1960, 520, 2030, cardCenterX = 480),
+            ScreenNodeInfo("午饭钱", 290, 2040, 460, 2095, cardCenterX = 480),
+            ScreenNodeInfo("转账", 190, 2145, 290, 2195, cardCenterX = 480),
+
+            // Chat input bar starting at y = 2215
+            ScreenNodeInfo("切换到按住说话", 20, 2215, 120, 2330),
+            ScreenNodeInfo("", 130, 2215, 820, 2330, className = "android.widget.EditText"),
+            ScreenNodeInfo("表情", 830, 2215, 930, 2330),
+            ScreenNodeInfo("更多功能按钮", 950, 2215, 1060, 2330)
+        )
+
+        val classified = WeChatScreenLayoutExtractor.classifyWeChatChatOrLauncher(nodes, 1080, 2400)
+        assertEquals(LauncherScreenMode.FRIEND_OR_GROUP_CHAT, classified.mode)
+        assertEquals("孙奇远", classified.peerName)
+
+        val (snapshot, _) = WeChatScreenLayoutExtractor.extractChatRoomSnapshot(
+            peerName = classified.peerName,
+            nodes = classified.visibleNodes,
+            screenWidth = 1080,
+            screenHeight = 2400,
+            timestampMillis = baseMillis,
+            justScrolled = false
+        )
+
+        assertEquals(1, snapshot.bubbles.size)
+        val b = snapshot.bubbles[0]
+        assertEquals(ChatBubbleSide.LEFT, b.side)
+        assertEquals(TransferBubbleStatus.PENDING, b.status)
+        assertEquals(2850L, b.amountCents)
+        assertEquals("午饭钱", b.remark)
+        assertEquals("下午6:14", b.timeDividerAbove)
+    }
+
+    @Test
+    fun `opening plus attachment tray in LauncherUI excludes tray 转账 button so no phantom bubble is created`() {
+        val nodes = listOf(
+            ScreenNodeInfo("返回", 16, 120, 110, 210),
+            ScreenNodeInfo("孙奇远", 140, 130, 320, 200),
+            ScreenNodeInfo("聊天信息", 960, 120, 1060, 210),
+            // Real completed transfer bubble sitting just above the raised input bar (y = 1480)
+            ScreenNodeInfo("孙奇远头像", 28, 1180, 148, 1300, isAvatar = true),
+            ScreenNodeInfo("￥50.00", 290, 1200, 520, 1270, cardCenterX = 480),
+            ScreenNodeInfo("已收款", 290, 1280, 460, 1335, cardCenterX = 480),
+            ScreenNodeInfo("转账", 190, 1380, 290, 1430, cardCenterX = 480),
+            // Raised input bar at y = 1480 (61% of screen) because "+" attachment tray is open below!
+            ScreenNodeInfo("切换到按住说话", 20, 1480, 120, 1590),
+            ScreenNodeInfo("", 130, 1480, 820, 1590, className = "android.widget.EditText"),
+            ScreenNodeInfo("表情", 830, 1480, 930, 1590),
+            ScreenNodeInfo("更多功能按钮，已展开", 950, 1480, 1060, 1590),
+            // "+" attachment tray buttons below input bar (including "转账" and "红包")
+            ScreenNodeInfo("相册", 80, 1680, 220, 1760),
+            ScreenNodeInfo("拍摄", 340, 1680, 480, 1760),
+            ScreenNodeInfo("红包", 80, 1940, 220, 2020),
+            ScreenNodeInfo("转账", 340, 1940, 480, 2020)
+        )
+
+        val classified = WeChatScreenLayoutExtractor.classifyWeChatChatOrLauncher(nodes, 1080, 2400)
+        assertEquals(LauncherScreenMode.FRIEND_OR_GROUP_CHAT, classified.mode)
+
+        val (snapshot, _) = WeChatScreenLayoutExtractor.extractChatRoomSnapshot(
+            peerName = classified.peerName,
+            nodes = classified.visibleNodes,
+            screenWidth = 1080,
+            screenHeight = 2400,
+            timestampMillis = baseMillis,
+            justScrolled = false
+        )
+
+        // ONLY the real completed bubble above the input bar should exist — NEVER a phantom bubble from the tray's "转账"!
+        assertEquals(1, snapshot.bubbles.size)
+        assertEquals(TransferBubbleStatus.RECEIPT, snapshot.bubbles[0].status)
+        assertEquals(5000L, snapshot.bubbles[0].amountCents)
+    }
+
+    @Test
+    fun `LauncherUI hosting WeChat Pay service chat routes to PAY_SERVICE_CHAT and extracts card`() {
+        val nodes = listOf(
+            ScreenNodeInfo("返回", 16, 120, 110, 210),
+            ScreenNodeInfo("微信支付", 140, 130, 340, 200),
+            ScreenNodeInfo("设置", 960, 120, 1060, 210),
+            ScreenNodeInfo("下午6:10", 440, 420, 640, 470),
+            ScreenNodeInfo("微信支付凭证\n11月27日", 100, 520, 600, 610),
+            ScreenNodeInfo("付款金额", 100, 640, 300, 690),
+            ScreenNodeInfo("￥15.80", 360, 640, 600, 710),
+            ScreenNodeInfo("付款方式", 100, 730, 300, 780),
+            ScreenNodeInfo("零钱", 360, 730, 500, 780),
+            ScreenNodeInfo("收款方", 100, 800, 300, 850),
+            ScreenNodeInfo("全家便利店", 360, 800, 620, 850),
+            ScreenNodeInfo("我的账单", 80, 2220, 340, 2340),
+            ScreenNodeInfo("支付服务", 560, 2220, 840, 2340)
+        )
+
+        val classified = WeChatScreenLayoutExtractor.classifyWeChatChatOrLauncher(nodes, 1080, 2400)
+        assertEquals(LauncherScreenMode.PAY_SERVICE_CHAT, classified.mode)
+        assertEquals("微信支付", classified.peerName)
+
+        val (svcSnapshot, _) = WeChatScreenLayoutExtractor.extractPayServiceSnapshot(
+            serviceName = classified.peerName,
+            nodes = classified.visibleNodes,
+            screenWidth = 1080,
+            screenHeight = 2400,
+            timestampMillis = baseMillis,
+            justScrolled = false
+        )
+        assertEquals(1, svcSnapshot.cards.size)
+
+        val tracker = WeChatPayServiceCardTracker(zoneId = zone)
+        val emitted = tracker.evaluate(svcSnapshot)
+        assertEquals(1, emitted.size)
+        assertEquals(1580L, emitted[0].amountCents)
+        assertEquals(TransactionType.EXPENSE, emitted[0].type)
+        assertEquals("全家便利店", emitted[0].merchant)
+        assertEquals("零钱", emitted[0].accountHint)
+    }
+
+    // =========================================================================
+    // 2. Sending & Receiving Red Packets + Red Packet Expiry Refund
+    // =========================================================================
+
+    @Test
+    fun `sending 1-on-1 red packet captures exact amount on new RIGHT red packet bubble and never fires on cancel`() {
+        val draftTracker = WeChatPaymentDraftTracker()
+        val chatTracker = WeChatChatTransferTracker()
+
+        // 1. Baseline chat before tapping + -> 红包
+        assertTrue(
+            chatTracker.evaluate(
+                ChatRoomTransferSnapshot("孙奇远", emptyList(), baseMillis, 2400, redPacketBubbles = emptyList()),
+                draftTracker
+            ).isEmpty()
+        )
+
+        // 2. User opens LuckyMoneyNewPrepareUI and types ¥10.00
+        draftTracker.observeScreen(
+            activityClass = "com.tencent.mm.plugin.luckymoney.ui.LuckyMoneyNewPrepareUI",
+            rawTexts = listOf("发红包", "金额", "10.00", "元", "恭喜发财，大吉大利", "￥", "10.00", "塞钱进红包"),
+            activeChatPeer = "孙奇远",
+            timestampMillis = baseMillis + 1_000L
+        )
+
+        // 3. Password sheet shows 零钱(剩余¥188.50) — must NOT misread 188.50 as red packet amount!
+        draftTracker.observeScreen(
+            activityClass = "com.tencent.kinda.framework.widget.base.UIPageFragmentActivity",
+            rawTexts = listOf("微信红包", "￥10.00", "付款方式", "零钱(剩余¥188.50)", "请输入支付密码"),
+            activeChatPeer = "孙奇远",
+            timestampMillis = baseMillis + 2_000L
+        )
+
+        // 4a. If user CANCELLED and returned to chat with NO new red packet bubble -> emits NOTHING!
+        assertTrue(
+            chatTracker.evaluate(
+                ChatRoomTransferSnapshot("孙奇远", emptyList(), baseMillis + 3_000L, 2400, redPacketBubbles = emptyList()),
+                draftTracker
+            ).isEmpty()
+        )
+
+        // 4b. When user ACTUALLY pays -> new RIGHT red packet bubble appears in chat -> emits EXPENSE ¥10.00!
+        val confirmed = chatTracker.evaluate(
+            ChatRoomTransferSnapshot(
+                peerName = "孙奇远",
+                bubbles = emptyList(),
+                timestampMillis = baseMillis + 4_000L,
+                screenHeightPx = 2400,
+                redPacketBubbles = listOf(
+                    ChatRedPacketBubble(
+                        side = ChatBubbleSide.RIGHT,
+                        status = RedPacketBubbleStatus.UNOPENED,
+                        topPx = 1700,
+                        bottomPx = 1960,
+                        blessing = "恭喜发财，大吉大利",
+                        timeDividerAbove = "下午6:15"
+                    )
+                )
+            ),
+            draftTracker
+        )
+
+        assertEquals(1, confirmed.size)
+        assertEquals(1000L, confirmed[0].transaction.amountCents)
+        assertEquals(TransactionType.EXPENSE, confirmed[0].transaction.type)
+        assertEquals("孙奇远", confirmed[0].transaction.merchant)
+        assertEquals("微信零钱", confirmed[0].transaction.accountHint)
+
+        // 5. Repeat scan does NOT double-emit!
+        val repeat = chatTracker.evaluate(
+            ChatRoomTransferSnapshot(
+                peerName = "孙奇远",
+                bubbles = emptyList(),
+                timestampMillis = baseMillis + 6_000L,
+                screenHeightPx = 2400,
+                redPacketBubbles = listOf(
+                    ChatRedPacketBubble(ChatBubbleSide.RIGHT, RedPacketBubbleStatus.UNOPENED, 1700, 1960, "恭喜发财，大吉大利", "下午6:15")
+                )
+            ),
+            draftTracker
+        )
+        assertTrue(repeat.isEmpty())
+    }
+
+    @Test
+    fun `group normal red packet extracts total preview 15 yuan instead of single 5 yuan`() {
+        val draftTracker = WeChatPaymentDraftTracker()
+        draftTracker.observeScreen(
+            activityClass = "com.tencent.mm.plugin.luckymoney.ui.LuckyMoneyNewPrepareUI",
+            rawTexts = listOf("发红包", "普通红包", "红包个数", "3", "个", "单个金额", "5.00", "元", "恭喜发财", "￥", "15.00", "塞钱进红包"),
+            activeChatPeer = "家人群(5)",
+            timestampMillis = baseMillis
+        )
+        val draft = draftTracker.peekActiveRedPacketDraft(baseMillis + 500L)
+        assertNotNull(draft)
+        assertEquals(1500L, draft!!.amountCents)
+    }
+
+    @Test
+    fun `claiming LAST red packet in a group with 已领完 parses as INCOME of user share not EXPENSE or group total`() {
+        val tx = engine.parseAccessibility(
+            RawAccessibilityEvent(
+                packageName = AccessibilityScreenParser.PACKAGE_WECHAT,
+                className = "com.tencent.mm.plugin.luckymoney.ui.LuckyMoneyDetailUI",
+                screenTexts = listOf(
+                    "老王的红包",
+                    "恭喜发财，大吉大利",
+                    "1.88",
+                    "元",
+                    "已存入零钱，可直接消费",
+                    "5个红包共10.00元，12秒被抢光，已领完",
+                    "张三",
+                    "3.12元",
+                    "李四",
+                    "5.00元"
+                ),
+                timestampMillis = baseMillis
+            )
+        )
+        assertNotNull(tx)
+        assertEquals(TransactionType.INCOME, tx!!.type)
+        assertEquals(188L, tx.amountCents)
+        assertEquals("老王的红包", tx.merchant)
+        assertEquals("微信零钱", tx.accountHint)
+    }
+
+    @Test
+    fun `viewing historical opened red packet from yesterday emits null`() {
+        val tx = engine.parseAccessibility(
+            RawAccessibilityEvent(
+                packageName = AccessibilityScreenParser.PACKAGE_WECHAT,
+                className = "com.tencent.mm.plugin.luckymoney.ui.LuckyMoneyDetailUI",
+                screenTexts = listOf(
+                    "老王的红包",
+                    "6.66",
+                    "元",
+                    "已存入零钱，可直接消费",
+                    "昨天 18:00"
+                ),
+                timestampMillis = baseMillis
+            )
+        )
+        assertNull(tx)
+    }
+
+    // =========================================================================
+    // 3. Outgoing Transfer + Friend Return (REFUND) + User Return (NO-OP)
+    // =========================================================================
+
+    @Test
+    fun `outgoing transfer recorded immediately on RIGHT PENDING does NOT double-record when friend accepts later`() {
+        val draftTracker = WeChatPaymentDraftTracker()
+        val chatTracker = WeChatChatTransferTracker()
+
+        // 1. Baseline chat (empty)
+        assertTrue(chatTracker.evaluate(ChatRoomTransferSnapshot("孙奇远", emptyList(), baseMillis, 2400), draftTracker).isEmpty())
+
+        // 2. User sends ¥50.00 transfer -> returns to chat with brand-new RIGHT PENDING bubble
+        draftTracker.observeScreen(
+            activityClass = "com.tencent.mm.plugin.remittance.ui.RemittanceUI",
+            rawTexts = listOf("转账给孙奇远", "转账金额", "￥", "50.00", "转账"),
+            activeChatPeer = "孙奇远",
+            timestampMillis = baseMillis + 1_000L
+        )
+        val onSend = chatTracker.evaluate(
+            ChatRoomTransferSnapshot(
+                peerName = "孙奇远",
+                bubbles = listOf(
+                    ChatTransferBubble(ChatBubbleSide.RIGHT, TransferBubbleStatus.PENDING, 5000L, 1500, 1740, "下午6:15", "蚊")
+                ),
+                timestampMillis = baseMillis + 3_000L,
+                screenHeightPx = 2400
+            ),
+            draftTracker
+        )
+        assertEquals(1, onSend.size)
+        assertEquals(TransactionType.EXPENSE, onSend[0].transaction.type)
+        assertEquals(5000L, onSend[0].transaction.amountCents)
+        assertEquals("孙奇远", onSend[0].transaction.merchant)
+
+        // 3. Friend accepts 2 minutes later across TWO separate frames (Frame 1: ACCEPTED, Frame 2: LEFT RECEIPT 200ms later) -> ZERO duplicate!
+        chatTracker.armFromNotification("孙奇远", "孙奇远: [转账] 已被接收", baseMillis + 120_000L)
+        val onAcceptFrame1 = chatTracker.evaluate(
+            ChatRoomTransferSnapshot(
+                peerName = "孙奇远",
+                bubbles = listOf(
+                    ChatTransferBubble(ChatBubbleSide.RIGHT, TransferBubbleStatus.ACCEPTED, 5000L, 1200, 1440, "下午6:15", "蚊")
+                ),
+                timestampMillis = baseMillis + 122_000L,
+                screenHeightPx = 2400
+            ),
+            draftTracker
+        )
+        assertTrue(onAcceptFrame1.isEmpty(), "Frame 1 (ACCEPTED) must NOT double-count outgoing transfer!")
+
+        val onAcceptFrame2 = chatTracker.evaluate(
+            ChatRoomTransferSnapshot(
+                peerName = "孙奇远",
+                bubbles = listOf(
+                    ChatTransferBubble(ChatBubbleSide.RIGHT, TransferBubbleStatus.ACCEPTED, 5000L, 1200, 1440, "下午6:15", "蚊"),
+                    ChatTransferBubble(ChatBubbleSide.LEFT, TransferBubbleStatus.RECEIPT, 5000L, 1500, 1740, "下午6:17", "孙奇远")
+                ),
+                timestampMillis = baseMillis + 122_200L,
+                screenHeightPx = 2400
+            ),
+            draftTracker
+        )
+        assertTrue(onAcceptFrame2.isEmpty(), "Frame 2 (LEFT RECEIPT) must NOT double-count outgoing transfer!")
+    }
+
+    @Test
+    fun `friend returning YOUR transfer in chat emits REFUND while YOU returning friend transfer emits NOTHING`() {
+        val chatTracker = WeChatChatTransferTracker()
+
+        // --- Case A: Friend returns YOUR ¥50.00 outgoing transfer -> REFUND ---
+        chatTracker.evaluate(
+            ChatRoomTransferSnapshot(
+                peerName = "孙奇远",
+                bubbles = listOf(
+                    ChatTransferBubble(ChatBubbleSide.RIGHT, TransferBubbleStatus.PENDING, 5000L, 1200, 1440, "下午6:15", "蚊")
+                ),
+                timestampMillis = baseMillis,
+                screenHeightPx = 2400
+            )
+        )
+        val friendReturned = chatTracker.evaluate(
+            ChatRoomTransferSnapshot(
+                peerName = "孙奇远",
+                bubbles = listOf(
+                    ChatTransferBubble(ChatBubbleSide.RIGHT, TransferBubbleStatus.REFUNDED, 5000L, 900, 1140, "下午6:15", "蚊"),
+                    ChatTransferBubble(ChatBubbleSide.LEFT, TransferBubbleStatus.REFUNDED, 5000L, 1200, 1440, "下午6:16", "孙奇远")
+                ),
+                timestampMillis = baseMillis + 5_000L,
+                screenHeightPx = 2400
+            )
+        )
+        assertEquals(1, friendReturned.size)
+        assertEquals(TransactionType.REFUND, friendReturned[0].transaction.type)
+        assertEquals(5000L, friendReturned[0].transaction.amountCents)
+        assertEquals("孙奇远", friendReturned[0].transaction.merchant)
+
+        // --- Case B: Friend sends YOU ¥88.00 and YOU tap 立即退还 -> MUST EMIT NOTHING! ---
+        chatTracker.reset()
+        chatTracker.evaluate(
+            ChatRoomTransferSnapshot(
+                peerName = "孙奇远",
+                bubbles = listOf(
+                    ChatTransferBubble(ChatBubbleSide.LEFT, TransferBubbleStatus.PENDING, 8800L, 1200, 1440, "下午6:20", "孙奇远")
+                ),
+                timestampMillis = baseMillis + 10_000L,
+                screenHeightPx = 2400
+            )
+        )
+        val youReturned = chatTracker.evaluate(
+            ChatRoomTransferSnapshot(
+                peerName = "孙奇远",
+                bubbles = listOf(
+                    ChatTransferBubble(ChatBubbleSide.LEFT, TransferBubbleStatus.REFUNDED, 8800L, 900, 1140, "下午6:20", "孙奇远"),
+                    ChatTransferBubble(ChatBubbleSide.RIGHT, TransferBubbleStatus.REFUNDED, 8800L, 1200, 1440, "下午6:21", "蚊")
+                ),
+                timestampMillis = baseMillis + 15_000L,
+                screenHeightPx = 2400
+            )
+        )
+        assertTrue(youReturned.isEmpty(), "Returning someone else's transfer never touched your wallet and must emit nothing!")
+    }
+
+    @Test
+    fun `peer transfer return notification resolves immediate REFUND from pending outgoing memory without opening chat`() {
+        val chatTracker = WeChatChatTransferTracker()
+
+        // Suppose UIPageFragmentActivity already recorded outgoing ¥30.00 to 孙奇远
+        chatTracker.markExternalOutgoingTransferRecorded("孙奇远", 3000L, baseMillis)
+
+        // Friend taps 退还 while user is outside WeChat -> notification arrives!
+        val armed = chatTracker.armFromNotification("孙奇远", "[转账] 已退还\n孙奇远: [转账] 已退还", baseMillis + 60_000L)
+        assertNotNull(armed)
+        assertEquals(TransactionType.REFUND, armed!!.second)
+
+        val immediate = chatTracker.tryResolveImmediateRefundFromNotification(armed.first, baseMillis + 60_000L)
+        assertNotNull(immediate)
+        assertEquals(TransactionType.REFUND, immediate!!.transaction.type)
+        assertEquals(3000L, immediate.transaction.amountCents)
+        assertEquals("孙奇远", immediate.transaction.merchant)
+    }
+
+    @Test
+    fun `bundled multi-line notification extracts peer name accurately`() {
+        val chatTracker = WeChatChatTransferTracker()
+        val armed = chatTracker.armFromNotification(
+            title = "微信",
+            content = "2条新消息\n[2条]孙奇远: [转账] 已被接收",
+            timestampMillis = baseMillis
+        )
+        assertNotNull(armed)
+        assertEquals("孙奇远", armed!!.first)
+        assertEquals(TransactionType.EXPENSE, armed.second)
+    }
+
+    // =========================================================================
+    // 4. Exact Real-World Logs from User's Xiaomi HyperOS + WeChat 8.0.x Device
+    // =========================================================================
+
+    @Test
+    fun `real-world UIPageFragmentActivity outgoing transfer OCR log parses EXPENSE without being blocked by 确认收款`() {
+        // Exact real-world text from user's device after cropping top HyperOS Dynamic Island:
+        val tx = engine.parseAccessibility(
+            event = RawAccessibilityEvent(
+                packageName = AccessibilityScreenParser.PACKAGE_WECHAT,
+                className = "com.tencent.kinda.framework.widget.base.UIPageFragmentActivity",
+                screenTexts = listOf("O支付成功", "待孙奇远确认收款", "0.01", "完成"),
+                timestampMillis = baseMillis
+            ),
+            captureSource = CaptureSource.OCR
+        )
+        assertNotNull(tx, "Must NOT be blocked by '确认收款' pre-payment blocker!")
+        assertEquals(1L, tx!!.amountCents)
+        assertEquals(TransactionType.EXPENSE, tx.type)
+        assertEquals("孙奇远", tx.merchant)
+        assertEquals(CaptureSource.OCR, tx.captureSource)
+    }
+
+    @Test
+    fun `real-world RemittanceDetailUI OCR log with 己收款 parses fresh transfer and rejects stale next-day view`() {
+        val realTokens = listOf(
+            "孙奇远己收款",
+            "0.01",
+            "|转账时间",
+            "2026年11月27日18:14:16",
+            "|收款时间",
+            "2026年11月27日 18:14:31",
+            "账单详情青"
+        )
+
+        val fresh = engine.parseAccessibility(
+            event = RawAccessibilityEvent(
+                packageName = AccessibilityScreenParser.PACKAGE_WECHAT,
+                className = "com.tencent.mm.plugin.remittance.ui.RemittanceDetailUI",
+                screenTexts = realTokens,
+                timestampMillis = baseMillis
+            ),
+            captureSource = CaptureSource.OCR
+        )
+        assertNotNull(fresh)
+        assertEquals(1L, fresh!!.amountCents)
+        assertEquals(TransactionType.EXPENSE, fresh.type)
+        assertEquals("孙奇远", fresh.merchant)
+
+        // Viewing the exact same screen 24 hours later -> MUST return null!
+        val nextDayMillis = baseMillis + 24 * 60 * 60 * 1000L
+        val stale = engine.parseAccessibility(
+            event = RawAccessibilityEvent(
+                packageName = AccessibilityScreenParser.PACKAGE_WECHAT,
+                className = "com.tencent.mm.plugin.remittance.ui.RemittanceDetailUI",
+                screenTexts = realTokens,
+                timestampMillis = nextDayMillis
+            ),
+            captureSource = CaptureSource.OCR
+        )
+        assertNull(stale, "Viewing an old transfer detail (>30 min old) must never create a duplicate!")
+    }
+
+    @Test
+    fun `RemittanceDetailUI refund vs user-initiated return and QR pay with promo banner parse cleanly`() {
+        // Peer returned YOUR transfer -> REFUND
+        val peerRefunded = engine.parseAccessibility(
+            RawAccessibilityEvent(
+                packageName = AccessibilityScreenParser.PACKAGE_WECHAT,
+                className = "com.tencent.mm.plugin.remittance.ui.RemittanceDetailUI",
+                screenTexts = listOf("孙奇远已退还", "￥50.00", "已退回零钱", "退还时间", "2026年11月27日 18:14:00"),
+                timestampMillis = baseMillis
+            )
+        )
+        assertNotNull(peerRefunded)
+        assertEquals(TransactionType.REFUND, peerRefunded!!.type)
+        assertEquals(5000L, peerRefunded.amountCents)
+        assertEquals("孙奇远", peerRefunded.merchant)
+        assertEquals("微信零钱", peerRefunded.accountHint)
+
+        // YOU returned Peer's transfer -> null
+        val userReturned = engine.parseAccessibility(
+            RawAccessibilityEvent(
+                packageName = AccessibilityScreenParser.PACKAGE_WECHAT,
+                className = "com.tencent.mm.plugin.remittance.ui.RemittanceDetailUI",
+                screenTexts = listOf("你已退还", "￥50.00", "已退还给对方", "退还时间", "2026年11月27日 18:14:00"),
+                timestampMillis = baseMillis
+            )
+        )
+        assertNull(userReturned)
+
+        // QR / Barcode pay success with bottom promotional banner "最高免单200元" -> picks ¥12.50 NOT ¥200!
+        val qrPay = engine.parseAccessibility(
+            RawAccessibilityEvent(
+                packageName = AccessibilityScreenParser.PACKAGE_WECHAT,
+                className = "com.tencent.kinda.framework.widget.base.UIPageFragmentActivity",
+                screenTexts = listOf("O支付成功", "美宜佳便利店", "￥12.50", "付款方式", "零钱", "摇一摇最高免单200元", "完成"),
+                timestampMillis = baseMillis
+            ),
+            captureSource = CaptureSource.OCR
+        )
+        assertNotNull(qrPay)
+        assertEquals(1250L, qrPay!!.amountCents)
+        assertEquals(TransactionType.EXPENSE, qrPay.type)
+        assertEquals("美宜佳便利店", qrPay.merchant)
+        assertEquals("零钱", qrPay.accountHint)
+
+        // Historical 账单详情 (7 days ago) -> MUST return null!
+        val oldBill = engine.parseAccessibility(
+            RawAccessibilityEvent(
+                packageName = AccessibilityScreenParser.PACKAGE_WECHAT,
+                className = "com.tencent.kinda.framework.widget.base.UIPageFragmentActivity",
+                screenTexts = listOf("账单详情", "美团外卖", "-36.80", "当前状态", "支付成功", "支付时间", "2026-11-20 12:00:00"),
+                timestampMillis = baseMillis
+            )
+        )
+        assertNull(oldBill, "Opening an old bill detail from last week must never record a duplicate!")
+    }
+
+    // =========================================================================
+    // 5. Service Card Undated Guard + Wallet Detail Refund + Cross-Path Dedup
+    // =========================================================================
+
+    @Test
+    fun `undated service card on passive entry emits nothing unless live notification armed`() {
+        val tracker = WeChatPayServiceCardTracker(zoneId = zone)
+        val undatedCard = WeChatPayServiceCard(
+            cardTitle = "微信支付凭证",
+            tokens = listOf("微信支付凭证", "付款金额", "￥99.00", "收款方", "老商户", "付款方式", "零钱"),
+            timeDividerAbove = null
+        )
+
+        val passive = tracker.evaluate(WeChatPayServiceSnapshot("微信支付", listOf(undatedCard), baseMillis, false))
+        assertTrue(passive.isEmpty(), "Undated card without armed notification must NOT emit on passive entry!")
+
+        tracker.armFromServiceNotification("微信支付", "微信支付凭证", baseMillis + 1_000L)
+        val armed = tracker.evaluate(WeChatPayServiceSnapshot("微信支付", listOf(undatedCard), baseMillis + 2_000L, false))
+        assertEquals(1, armed.size)
+        assertEquals(9900L, armed[0].amountCents)
+    }
+
+    @Test
+    fun `wallet detail parser handles transfer refund, barcode pay, and notification red packet refund`() {
+        val batch = WeChatWalletDetailParser.parse(
+            RawAccessibilityEvent(
+                packageName = AccessibilityScreenParser.PACKAGE_WECHAT,
+                screenTexts = listOf(
+                    "零钱明细",
+                    "转账-退还\n+50.00\n18:10\n余额 200.00",
+                    "付款码支付-便利店",
+                    "-12.50",
+                    "18:05",
+                    "余额 150.00"
+                ),
+                timestampMillis = baseMillis
+            ),
+            zoneId = zone
+        )
+        assertNotNull(batch)
+        assertEquals(2, batch!!.transactions.size)
+        assertEquals(TransactionType.REFUND, batch.transactions[0].type)
+        assertEquals(5000L, batch.transactions[0].amountCents)
+        assertEquals(TransactionType.EXPENSE, batch.transactions[1].type)
+        assertEquals("便利店", batch.transactions[1].merchant)
+
+        // Notification: red packet refund & transfer expiry refund
+        val rpRefund = engine.parseNotification(
+            RawNotificationEvent(
+                packageName = WeChatNotificationParser.PACKAGE_WECHAT,
+                title = "微信支付",
+                content = "微信红包退款通知：你发出的红包过期退还10.00元至零钱",
+                timestampMillis = baseMillis
+            )
+        )
+        assertNotNull(rpRefund)
+        assertEquals(TransactionType.REFUND, rpRefund!!.type)
+        assertEquals(1000L, rpRefund.amountCents)
+        assertEquals("微信零钱", rpRefund.accountHint)
+    }
+
+    @Test
+    fun `cross-path dedup merges RemittanceDetailUI generic merchant with ChatRoom peer name`() {
+        val existingFromDetailOcr = ExistingRecordSnapshot(
+            id = 10L,
+            amountCents = 6600L,
+            type = TransactionType.INCOME,
+            platform = PaymentPlatform.WECHAT,
+            merchant = "微信转账收款",
+            accountHint = "微信零钱",
+            occurredAtMillis = baseMillis,
+            sources = setOf(CaptureSource.OCR)
+        )
+        val incomingFromChatA11y = com.moneyremember.engine.model.ParsedTransaction(
+            amountCents = 6600L,
+            type = TransactionType.INCOME,
+            platform = PaymentPlatform.WECHAT,
+            captureSource = CaptureSource.ACCESSIBILITY,
+            merchant = "孙奇远",
+            accountHint = "微信零钱",
+            occurredAtMillis = baseMillis + 2_500L
+        )
+
+        val decision = TransactionDeduplicator.evaluate(incomingFromChatA11y, listOf(existingFromDetailOcr))
+        assertTrue(decision is DeduplicationDecision.MergeWithExisting)
+        val merged = decision as DeduplicationDecision.MergeWithExisting
+        assertEquals("孙奇远", merged.mergedMerchant)
+        assertEquals(10L, merged.existingId)
+    }
+
+    // =========================================================================
+    // 6. Adversarial Regression Suite (Review Round Fixes)
+    // =========================================================================
+
+    @Test
+    fun `AmountExtractor and service card handle sign-before-currency like -￥12_50 and +￥50_00`() {
+        assertEquals(1250L, com.moneyremember.engine.parser.AmountExtractor.extractStandaloneAmountCents("-￥12.50"))
+        assertEquals(5000L, com.moneyremember.engine.parser.AmountExtractor.extractStandaloneAmountCents("+￥50.00"))
+        assertEquals(1L, com.moneyremember.engine.parser.AmountExtractor.extractStandaloneAmountCents("-¥0.01"))
+        assertEquals(1250L, com.moneyremember.engine.parser.AmountExtractor.extractPrimaryAmountCents("实付 -￥12.50"))
+        assertNull(com.moneyremember.engine.parser.AmountExtractor.extractStandaloneAmountCents("+-12.50"))
+
+        val card = WeChatPayServiceCard(
+            cardTitle = "微信支付凭证",
+            tokens = listOf("微信支付凭证", "-￥", "12.50", "收款方", "便利店", "付款方式", "零钱"),
+            timeDividerAbove = "下午6:10"
+        )
+        val parsed = WeChatPayServiceCardTracker.parseSingleCard(card, baseMillis, zone)
+        assertNotNull(parsed)
+        assertEquals(1250L, parsed!!.amountCents)
+        assertEquals(TransactionType.EXPENSE, parsed.type)
+
+        val signedBillIncome = engine.parseAccessibility(
+            RawAccessibilityEvent(
+                packageName = AccessibilityScreenParser.PACKAGE_WECHAT,
+                className = "com.tencent.kinda.framework.widget.base.UIPageFragmentActivity",
+                screenTexts = listOf("账单详情", "微信好友", "+￥50.00", "当前状态", "已收款"),
+                timestampMillis = baseMillis
+            )
+        )
+        assertNotNull(signedBillIncome)
+        assertEquals(5000L, signedBillIncome!!.amountCents)
+        assertEquals(TransactionType.INCOME, signedBillIncome.type)
+    }
+
+    @Test
+    fun `LuckyMoneyDetailUI rejects finished group packet you missed and your own sent packet and same-day stale reopen`() {
+        // 1. Someone else's finished group red packet you did NOT win (no 已存入零钱) -> MUST be null (not fake EXPENSE!)
+        val missedGroupPacket = engine.parseAccessibility(
+            RawAccessibilityEvent(
+                packageName = AccessibilityScreenParser.PACKAGE_WECHAT,
+                className = "com.tencent.mm.plugin.luckymoney.ui.LuckyMoneyDetailUI",
+                screenTexts = listOf(
+                    "老王的红包",
+                    "恭喜发财，大吉大利",
+                    "3个红包共10.00元，12秒被抢光，已领完",
+                    "张三",
+                    "3.12元",
+                    "18:14",
+                    "李四",
+                    "4.20元",
+                    "18:14"
+                ),
+                timestampMillis = baseMillis
+            )
+        )
+        assertNull(missedGroupPacket, "Viewing someone else's finished red packet must NEVER create a fake EXPENSE!")
+
+        // 2. Viewing your own sent red packet (发出的红包 / 已领完) -> MUST be null (not duplicate/wrong EXPENSE!)
+        val ownSentPacket = engine.parseAccessibility(
+            RawAccessibilityEvent(
+                packageName = AccessibilityScreenParser.PACKAGE_WECHAT,
+                className = "com.tencent.mm.plugin.luckymoney.ui.LuckyMoneyDetailUI",
+                screenTexts = listOf(
+                    "我的红包",
+                    "发出的红包",
+                    "已领取2/3个，共6.00/10.00元",
+                    "张三",
+                    "2.80元",
+                    "18:14",
+                    "李四",
+                    "3.20元",
+                    "18:14"
+                ),
+                timestampMillis = baseMillis
+            )
+        )
+        assertNull(ownSentPacket, "Viewing your own sent red packet detail must NEVER create a fake EXPENSE!")
+
+        // 3. Reopening a red packet claimed 4 hours ago TODAY (14:20 at 18:14) -> MUST be null!
+        val staleSameDay = engine.parseAccessibility(
+            RawAccessibilityEvent(
+                packageName = AccessibilityScreenParser.PACKAGE_WECHAT,
+                className = "com.tencent.mm.plugin.luckymoney.ui.LuckyMoneyDetailUI",
+                screenTexts = listOf("老王的红包", "6.66", "元", "已存入零钱，可直接消费", "14:20"),
+                timestampMillis = baseMillis
+            )
+        )
+        assertNull(staleSameDay, "Reopening a red packet claimed hours ago today must not duplicate!")
+
+        // 4. Claiming leftover piece TODAY (18:14) of a group red packet started YESTERDAY -> MUST be INCOME!
+        val leftoverClaim = engine.parseAccessibility(
+            RawAccessibilityEvent(
+                packageName = AccessibilityScreenParser.PACKAGE_WECHAT,
+                className = "com.tencent.mm.plugin.luckymoney.ui.LuckyMoneyDetailUI",
+                screenTexts = listOf(
+                    "老王的红包",
+                    "1.88",
+                    "元",
+                    "已存入零钱，可直接消费",
+                    "张三",
+                    "3.12元",
+                    "昨天 20:05",
+                    "我",
+                    "1.88元",
+                    "18:14"
+                ),
+                timestampMillis = baseMillis
+            )
+        )
+        assertNotNull(leftoverClaim, "Claiming a leftover piece today from yesterday's group red packet must record INCOME!")
+        assertEquals(TransactionType.INCOME, leftoverClaim!!.type)
+        assertEquals(188L, leftoverClaim.amountCents)
+    }
+
+    @Test
+    fun `OCR icon noise, O-for-0 digits, leaked status bar, masked real name, and CollectMainUI live pay parse cleanly`() {
+        val ocrPay = engine.parseAccessibility(
+            event = RawAccessibilityEvent(
+                packageName = AccessibilityScreenParser.PACKAGE_WECHAT,
+                className = "com.tencent.kinda.framework.widget.base.UIPageFragmentActivity",
+                screenTexts = listOf("6:14 M", "5G", "◎支付成功", "星巴克", "￥1O.5O", "完成"),
+                timestampMillis = baseMillis
+            ),
+            captureSource = CaptureSource.OCR
+        )
+        assertNotNull(ocrPay)
+        assertEquals(1050L, ocrPay!!.amountCents)
+        assertEquals("星巴克", ocrPay.merchant)
+
+        val maskedTransfer = engine.parseAccessibility(
+            event = RawAccessibilityEvent(
+                packageName = AccessibilityScreenParser.PACKAGE_WECHAT,
+                className = "com.tencent.kinda.framework.widget.base.UIPageFragmentActivity",
+                screenTexts = listOf("©支付成功", "待孙奇远(*奇远)确认收款", "0.01", "完成"),
+                timestampMillis = baseMillis
+            ),
+            captureSource = CaptureSource.OCR
+        )
+        assertNotNull(maskedTransfer)
+        assertEquals("孙奇远", maskedTransfer!!.merchant)
+
+        val collectLive = engine.parseAccessibility(
+            RawAccessibilityEvent(
+                packageName = AccessibilityScreenParser.PACKAGE_WECHAT,
+                className = "com.tencent.mm.plugin.collect.ui.CollectMainUI",
+                screenTexts = listOf("二维码收款", "扫一扫向我付钱", "张三", "已付款", "￥15.00"),
+                timestampMillis = baseMillis
+            )
+        )
+        assertNotNull(collectLive)
+        assertEquals(TransactionType.INCOME, collectLive!!.type)
+        assertEquals(1500L, collectLive.amountCents)
+        assertEquals("张三", collectLive.merchant)
+
+        // isTransferAcceptPendingScreen distinguishes incoming transfer confirmation from outgoing pay success / wallet
+        assertTrue(AccessibilityScreenParser.isTransferAcceptPendingScreen(listOf("待你确认收款", "￥50.00", "确认收款")))
+        assertTrue(!AccessibilityScreenParser.isTransferAcceptPendingScreen(listOf("O支付成功", "待孙奇远确认收款", "0.01", "完成")))
+        assertTrue(!AccessibilityScreenParser.isTransferAcceptPendingScreen(listOf("我的零钱", "¥128.00", "充值", "提现")))
+    }
+
+    @Test
+    fun `LauncherUI background MainTabUI WeChat Pay row and chat messages saying 账单 or 发送 never hijack or crop chat`() {
+        val nodes = listOf(
+            // Background MainTabUI nodes that STILL report isVisibleToUser = true on some HyperOS/WeChat builds!
+            ScreenNodeInfo("微信(12)", 100, 125, 290, 195, isVisibleToUser = true),
+            ScreenNodeInfo("微信支付", 180, 270, 420, 325, isVisibleToUser = true),
+            ScreenNodeInfo("通讯录", 320, 2240, 480, 2340, isVisibleToUser = true),
+            ScreenNodeInfo("发现", 600, 2240, 740, 2340, isVisibleToUser = true),
+            ScreenNodeInfo("我", 870, 2240, 1000, 2340, isVisibleToUser = true),
+
+            // Foreground ChattingUIFragment ActionBar
+            ScreenNodeInfo("返回", 16, 120, 110, 210),
+            ScreenNodeInfo("孙奇远", 140, 130, 320, 200),
+            ScreenNodeInfo("聊天信息", 960, 120, 1060, 210),
+
+            // Chat messages containing tricky words "账单" & "发送" at y=900 (must NOT chop off bubbles below!)
+            ScreenNodeInfo("孙奇远头像", 28, 880, 148, 1000, isAvatar = true),
+            ScreenNodeInfo("账单", 190, 900, 310, 960),
+            ScreenNodeInfo("发送", 190, 1020, 310, 1080),
+
+            // Real transfer bubble BELOW those messages at y=1600
+            ScreenNodeInfo("下午6:14", 440, 1520, 640, 1570),
+            ScreenNodeInfo("孙奇远头像", 28, 1600, 148, 1720, isAvatar = true),
+            ScreenNodeInfo("￥66.00", 290, 1620, 520, 1690, cardCenterX = 480),
+            ScreenNodeInfo("已收款", 290, 1700, 460, 1755, cardCenterX = 480),
+            ScreenNodeInfo("转账", 190, 1800, 290, 1850, cardCenterX = 480),
+
+            // Actual bottom input bar at y=2215
+            ScreenNodeInfo("切换到按住说话", 20, 2215, 120, 2330),
+            ScreenNodeInfo("", 130, 2215, 820, 2330, className = "android.widget.EditText"),
+            ScreenNodeInfo("更多功能按钮", 950, 2215, 1060, 2330)
+        )
+
+        val classified = WeChatScreenLayoutExtractor.classifyWeChatChatOrLauncher(nodes, 1080, 2400)
+        assertEquals(LauncherScreenMode.FRIEND_OR_GROUP_CHAT, classified.mode)
+        assertEquals("孙奇远", classified.peerName)
+
+        val (snapshot, _) = WeChatScreenLayoutExtractor.extractChatRoomSnapshot(
+            peerName = classified.peerName,
+            nodes = classified.visibleNodes,
+            screenWidth = 1080,
+            screenHeight = 2400,
+            timestampMillis = baseMillis,
+            justScrolled = false
+        )
+        assertEquals(1, snapshot.bubbles.size, "Chat messages '账单'/'发送' must NOT crop off transfer bubble below!")
+        assertEquals(6600L, snapshot.bubbles[0].amountCents)
+    }
+
+    @Test
+    fun `scrolling up, exiting to home tabs, and re-entering chat with old same-day receipt emits zero false positives`() {
+        val tracker = WeChatChatTransferTracker(zoneId = zone)
+
+        // 1. User scrolled up in 孙奇远's chat (0 bubbles visible in scrolled-up history)
+        assertTrue(
+            tracker.evaluate(
+                ChatRoomTransferSnapshot("孙奇远", emptyList(), baseMillis, 2400, justScrolled = true)
+            ).isEmpty()
+        )
+        // 2. User backed out to LauncherUI HOME_TABS
+        tracker.onReturnedToHomeTabs()
+
+        // 3. 10 seconds later user re-enters 孙奇远's chat (at bottom, showing 4-hour-old 下午2:00 receipt!)
+        val reentered = tracker.evaluate(
+            ChatRoomTransferSnapshot(
+                peerName = "孙奇远",
+                bubbles = listOf(
+                    ChatTransferBubble(ChatBubbleSide.LEFT, TransferBubbleStatus.RECEIPT, 50000L, 1500, 1750, "下午2:00", "孙奇远")
+                ),
+                timestampMillis = baseMillis + 10_000L,
+                screenHeightPx = 2400,
+                justScrolled = false
+            )
+        )
+        assertTrue(reentered.isEmpty(), "Re-entering chat with a 4-hour-old same-day receipt must NOT emit a false positive!")
+    }
+
+    @Test
+    fun `wildcard external transfer dedups acceptance and non-pending RemittanceDetailUI does not poison pending queue`() {
+        val tracker = WeChatChatTransferTracker(zoneId = zone)
+
+        // 1. UIPageFragmentActivity recorded outgoing transfer with generic merchant "微信转账" (isPending = true)
+        tracker.markExternalOutgoingTransferRecorded("微信转账", 1L, baseMillis, isPending = true)
+        // 10 minutes later (outside 90s DB dedup window!), friend accepts -> notification + chat Rule B
+        tracker.armFromNotification("孙奇远", "孙奇远: [转账] 已被接收", baseMillis + 600_000L)
+        val afterAccept = tracker.evaluate(
+            ChatRoomTransferSnapshot(
+                peerName = "孙奇远",
+                bubbles = listOf(
+                    ChatTransferBubble(ChatBubbleSide.RIGHT, TransferBubbleStatus.ACCEPTED, 1L, 1000, 1240, "下午6:24", "蚊"),
+                    ChatTransferBubble(ChatBubbleSide.LEFT, TransferBubbleStatus.RECEIPT, 1L, 1300, 1540, "下午6:24", "孙奇远")
+                ),
+                timestampMillis = baseMillis + 602_000L,
+                screenHeightPx = 2400
+            )
+        )
+        assertTrue(afterAccept.isEmpty(), "Generic '微信转账' external record must match peer '孙奇远' and suppress duplicate!")
+
+        // 2. Already-accepted RemittanceDetailUI (isPending = false) must NOT trigger fake immediate refund later!
+        tracker.markExternalOutgoingTransferRecorded("孙奇远", 2000L, baseMillis + 700_000L, isPending = false)
+        assertNull(tracker.tryResolveImmediateRefundFromNotification("孙奇远", baseMillis + 710_000L))
+    }
+
+    @Test
+    fun `draft tracker isolates credit card from red packets and supports group titles ending in member count`() {
+        val draftTracker = WeChatPaymentDraftTracker()
+        val chatTracker = WeChatChatTransferTracker(zoneId = zone)
+
+        // 1. User paid at supermarket with barcode pay using CREDIT CARD
+        draftTracker.observeScreen(
+            activityClass = "com.tencent.mm.plugin.offline.ui.WalletOfflineCoinPurseUI",
+            rawTexts = listOf("向商家付款", "优先使用此支付方式", "招商银行信用卡(1234)"),
+            activeChatPeer = "",
+            timestampMillis = baseMillis
+        )
+        // 2. 20s later user sends exclusive red packet in group "一家人(5)" (no character "群"!)
+        chatTracker.evaluate(ChatRoomTransferSnapshot("一家人(5)", emptyList(), baseMillis + 15_000L, 2400), draftTracker)
+        draftTracker.observeScreen(
+            activityClass = "com.tencent.mm.plugin.luckymoney.ui.LuckyMoneyExclusivePrepareUI",
+            rawTexts = listOf("发红包", "发给谁", "孙奇远", "金额", "20.00", "元", "￥20.00", "塞钱进红包"),
+            activeChatPeer = "一家人(5)",
+            timestampMillis = baseMillis + 20_000L
+        )
+        val emitted = chatTracker.evaluate(
+            ChatRoomTransferSnapshot(
+                peerName = "一家人(5)",
+                bubbles = emptyList(),
+                timestampMillis = baseMillis + 24_000L,
+                screenHeightPx = 2400,
+                redPacketBubbles = listOf(
+                    ChatRedPacketBubble(ChatBubbleSide.RIGHT, RedPacketBubbleStatus.UNOPENED, 1700, 1960, "恭喜发财", "下午6:15")
+                )
+            ),
+            draftTracker
+        )
+        assertEquals(1, emitted.size)
+        assertEquals(2000L, emitted[0].transaction.amountCents)
+        assertEquals("微信零钱", emitted[0].transaction.accountHint, "Red packet must NEVER inherit barcode credit card!")
+
+        // 3. RemittanceBusiUI (merchant QR scan) must NOT create a friend transfer draft
+        draftTracker.observeScreen(
+            activityClass = "com.tencent.mm.plugin.remittance.ui.RemittanceBusiUI",
+            rawTexts = listOf("付款给 张三早餐店", "金额", "￥15.00", "付款"),
+            activeChatPeer = "",
+            timestampMillis = baseMillis + 30_000L
+        )
+        assertNull(draftTracker.peekActiveTransferDraft(baseMillis + 31_000L))
+
+        // 4. Single earlier RIGHT red packet near top pushed off-screen by brand-new UNOPENED RIGHT red packet at bottom
+        chatTracker.reset()
+        chatTracker.evaluate(
+            ChatRoomTransferSnapshot(
+                peerName = "孙奇远",
+                bubbles = emptyList(),
+                timestampMillis = baseMillis + 40_000L,
+                screenHeightPx = 2400,
+                redPacketBubbles = listOf(
+                    ChatRedPacketBubble(ChatBubbleSide.RIGHT, RedPacketBubbleStatus.CLAIMED, 320, 560, "早上的红包", "下午6:10")
+                )
+            ),
+            draftTracker
+        )
+        draftTracker.observeScreen(
+            activityClass = "com.tencent.mm.plugin.luckymoney.ui.LuckyMoneyNewPrepareUI",
+            rawTexts = listOf("发红包", "金额", "8.88", "元", "￥8.88", "塞钱进红包"),
+            activeChatPeer = "孙奇远",
+            timestampMillis = baseMillis + 42_000L
+        )
+        val pushedOutConfirmed = chatTracker.evaluate(
+            ChatRoomTransferSnapshot(
+                peerName = "孙奇远",
+                bubbles = emptyList(),
+                timestampMillis = baseMillis + 45_000L,
+                screenHeightPx = 2400,
+                redPacketBubbles = listOf(
+                    ChatRedPacketBubble(ChatBubbleSide.RIGHT, RedPacketBubbleStatus.UNOPENED, 1720, 1980, "恭喜发财", "下午6:15")
+                )
+            ),
+            draftTracker
+        )
+        assertEquals(1, pushedOutConfirmed.size, "New UNOPENED red packet at bottom must still confirm when single older packet scrolled off top!")
+        assertEquals(888L, pushedOutConfirmed[0].transaction.amountCents)
+    }
+
+    @Test
+    fun `off-screen user-returned transfer RIGHT 已退还 emits nothing while casual friend chat notifications are ignored`() {
+        val tracker = WeChatChatTransferTracker(zoneId = zone)
+        // Even if a refund trigger were armed, an active RIGHT "已退还" (without "被") is YOU returning peer's transfer!
+        tracker.armFromNotification("孙奇远", "[转账] 已退还", baseMillis)
+        val offscreenUserReturn = tracker.evaluate(
+            ChatRoomTransferSnapshot(
+                peerName = "孙奇远",
+                bubbles = listOf(
+                    ChatTransferBubble(
+                        side = ChatBubbleSide.RIGHT,
+                        status = TransferBubbleStatus.REFUNDED,
+                        amountCents = 8800L,
+                        topPx = 1500,
+                        bottomPx = 1750,
+                        timeDividerAbove = "下午6:14",
+                        avatarName = "蚊",
+                        rawStatusText = "已退还"
+                    )
+                ),
+                timestampMillis = baseMillis + 2_000L,
+                screenHeightPx = 2400
+            )
+        )
+        assertTrue(offscreenUserReturn.isEmpty(), "Active RIGHT '已退还' means YOU returned peer's transfer -> must emit nothing!")
+
+        // Casual friend/group chat notifications talking about money must NEVER create transactions!
+        assertNull(
+            engine.parseNotification(
+                RawNotificationEvent(WeChatNotificationParser.PACKAGE_WECHAT, "孙奇远", "孙奇远: 我今天收款了50元", timestampMillis = baseMillis)
+            )
+        )
+        assertNull(
+            engine.parseNotification(
+                RawNotificationEvent(WeChatNotificationParser.PACKAGE_WECHAT, "同事群", "张三: 我已支付25.00元", timestampMillis = baseMillis)
+            )
+        )
+        assertNull(
+            engine.parseNotification(
+                RawNotificationEvent(WeChatNotificationParser.PACKAGE_WECHAT, "微信", "[2条]孙奇远: 淘宝已退回30元给我", timestampMillis = baseMillis)
+            )
+        )
+    }
+
+    @Test
+    fun `wallet detail parser keeps row timestamps isolated without balance tokens and parses 元 suffix`() {
+        val batch = WeChatWalletDetailParser.parse(
+            RawAccessibilityEvent(
+                packageName = AccessibilityScreenParser.PACKAGE_WECHAT,
+                screenTexts = listOf(
+                    "零钱明细",
+                    "扫码付款-给早餐店",
+                    "2026-11-27 08:15:00",
+                    "-8.50",
+                    "扫码付款-给便利店",
+                    "2026-11-27 18:10:00",
+                    "-12.00",
+                    "余额 128.56元"
+                ),
+                timestampMillis = baseMillis
+            ),
+            zoneId = zone
+        )
+        assertNotNull(batch)
+        assertEquals(2, batch!!.transactions.size)
+        val expectedMorning = LocalDateTime.of(2026, 11, 27, 8, 15, 0).atZone(zone).toInstant().toEpochMilli()
+        val expectedEvening = LocalDateTime.of(2026, 11, 27, 18, 10, 0).atZone(zone).toInstant().toEpochMilli()
+        assertEquals(expectedMorning, batch.transactions[0].occurredAtMillis, "Row 1 must use its own 08:15 timestamp, not Row 2's!")
+        assertEquals(expectedEvening, batch.transactions[1].occurredAtMillis)
+        assertEquals(12856L, batch.latestBalanceCents)
+    }
+
+    @Test
+    fun `wallet detail parser recognizes cropped-header Kinda OCR rows with explicit 余额 while rejecting non-detail screens`() {
+        // 1. Cropped top 10.5% removes "零钱明细" header; OCR returns rows with explicit "余额 <amount>"
+        //    plus minor OCR O/0 noise and a bottom row whose balance was clipped by bottom 7% crop
+        val croppedKindaOcr = WeChatWalletDetailParser.parse(
+            RawAccessibilityEvent(
+                packageName = AccessibilityScreenParser.PACKAGE_WECHAT,
+                className = "com.tencent.kinda.framework.widget.base.UIPageFragmentActivity",
+                screenTexts = listOf(
+                    "2026年11月",
+                    "扫二维码付款-给美宜佳",
+                    "-1O.5O",
+                    "11月27日 18:10",
+                    "余额 18O.50",
+                    "二维码收款-来自孙奇远",
+                    "+66.00",
+                    "11月27日 18:05",
+                    "余额",
+                    "191.00",
+                    "转账-退还",
+                    "+50.00",
+                    "11月27日 17:40"
+                ),
+                timestampMillis = baseMillis
+            ),
+            zoneId = zone
+        )
+        assertNotNull(croppedKindaOcr, "Headerless Kinda 零钱明细 OCR with explicit per-row 余额 must be recognized!")
+        assertEquals("微信零钱", croppedKindaOcr!!.accountName)
+        assertEquals(18050L, croppedKindaOcr.latestBalanceCents)
+        assertEquals(3, croppedKindaOcr.transactions.size)
+        assertEquals(TransactionType.EXPENSE, croppedKindaOcr.transactions[0].type)
+        assertEquals(1050L, croppedKindaOcr.transactions[0].amountCents)
+        assertEquals("美宜佳", croppedKindaOcr.transactions[0].merchant)
+        assertEquals(TransactionType.INCOME, croppedKindaOcr.transactions[1].type)
+        assertEquals(6600L, croppedKindaOcr.transactions[1].amountCents)
+        assertEquals("孙奇远", croppedKindaOcr.transactions[1].merchant)
+        assertEquals(19100L, croppedKindaOcr.transactions[1].balanceAfterCents)
+        assertEquals(TransactionType.REFUND, croppedKindaOcr.transactions[2].type)
+        assertEquals(5000L, croppedKindaOcr.transactions[2].amountCents)
+
+        // 2. Non-detail screen: All Bills list (scrolled, no header, NO per-row 余额) -> MUST return null!
+        val allBillsNoBalance = WeChatWalletDetailParser.parse(
+            RawAccessibilityEvent(
+                packageName = AccessibilityScreenParser.PACKAGE_WECHAT,
+                className = "com.tencent.kinda.framework.widget.base.UIPageFragmentActivity",
+                screenTexts = listOf(
+                    "扫二维码付款-给美宜佳",
+                    "-12.50",
+                    "11月27日 18:10",
+                    "星巴克",
+                    "-35.00",
+                    "11月27日 15:20"
+                ),
+                timestampMillis = baseMillis
+            ),
+            zoneId = zone
+        )
+        assertNull(allBillsNoBalance, "Headerless list without per-row 余额 must NOT be treated as 微信零钱明细!")
+
+        // 3. Bank official account WebView showing bank card history with 余额 -> MUST return null!
+        val bankWebView = WeChatWalletDetailParser.parse(
+            RawAccessibilityEvent(
+                packageName = AccessibilityScreenParser.PACKAGE_WECHAT,
+                className = "com.tencent.mm.plugin.webview.ui.tools.MMWebViewUI",
+                screenTexts = listOf(
+                    "财付通消费",
+                    "-50.00",
+                    "2026-11-27 18:10:00",
+                    "余额 10000.00"
+                ),
+                timestampMillis = baseMillis
+            ),
+            zoneId = zone
+        )
+        assertNull(bankWebView, "Bank WebView inside WeChat must NEVER overwrite 微信零钱 balance!")
+
+        // 4. Non-detail screen with "剩余" (not explicit "余额") or bare integer balance -> MUST return null!
+        val nonWalletRemaining = WeChatWalletDetailParser.parse(
+            RawAccessibilityEvent(
+                packageName = AccessibilityScreenParser.PACKAGE_WECHAT,
+                className = "com.tencent.kinda.framework.widget.base.UIPageFragmentActivity",
+                screenTexts = listOf(
+                    "立减金活动",
+                    "-5.00",
+                    "11月27日 18:10",
+                    "剩余 10.00"
+                ),
+                timestampMillis = baseMillis
+            ),
+            zoneId = zone
+        )
+        assertNull(nonWalletRemaining, "Headerless screen with 剩余 instead of 余额 must return null!")
+
+        // 5. Bill detail page -> MUST return null!
+        val billDetail = WeChatWalletDetailParser.parse(
+            RawAccessibilityEvent(
+                packageName = AccessibilityScreenParser.PACKAGE_WECHAT,
+                className = "com.tencent.kinda.framework.widget.base.UIPageFragmentActivity",
+                screenTexts = listOf(
+                    "账单详情",
+                    "美宜佳",
+                    "-12.50",
+                    "2026-11-27 18:10:00",
+                    "余额 187.50"
+                ),
+                timestampMillis = baseMillis
+            ),
+            zoneId = zone
+        )
+        assertNull(billDetail, "账单详情 must never be parsed by WeChatWalletDetailParser!")
+    }
+}

@@ -136,11 +136,12 @@ class LedgerRepository(
             is DeduplicationDecision.MergeWithExisting -> {
                 val existing = transactionDao.getById(decision.existingId)
                 if (existing != null) {
+                    val normalizedMergedAccount = normalizeAccountName(decision.mergedAccountHint, existing.txPlatform())
                     val mergedSources = (existing.sourceSet() + decision.addedSource)
                         .joinToString(",") { it.name }
                     val updated = existing.copy(
                         merchant = decision.mergedMerchant,
-                        accountName = decision.mergedAccountHint,
+                        accountName = normalizedMergedAccount,
                         tradeNo = decision.mergedTradeNo,
                         cardTail = decision.mergedCardTail,
                         balanceAfterCents = decision.mergedBalanceAfterCents,
@@ -148,13 +149,38 @@ class LedgerRepository(
                     )
                     transactionDao.update(updated)
 
+                    // If account was upgraded (e.g., 微信零钱 -> 建设银行储蓄卡(3086)), reverse delta on old account
+                    if (existing.accountName != updated.accountName) {
+                        val oldAccount = accountDao.findByName(existing.accountName)
+                        if (oldAccount != null) {
+                            val reverseDelta = when (existing.txType()) {
+                                TransactionType.EXPENSE -> existing.amountCents
+                                TransactionType.INCOME, TransactionType.REFUND -> -existing.amountCents
+                                TransactionType.TRANSFER -> 0L
+                            }
+                            if (reverseDelta != 0L) {
+                                accountDao.adjustBalance(oldAccount.id, reverseDelta)
+                            }
+                        }
+                        if (decision.mergedBalanceAfterCents == null) {
+                            ensureAccountForTransaction(
+                                accountHint = updated.accountName,
+                                platform = inferPlatformFromAccount(updated.accountName),
+                                cardTail = updated.cardTail,
+                                balanceAfterCents = null,
+                                amountCents = updated.amountCents,
+                                type = updated.txType()
+                            )
+                        }
+                    }
+
                     // If SMS provided exact remaining balance on a bank card, sync the account balance
                     val exactBalance = decision.mergedBalanceAfterCents
                     if (exactBalance != null) {
                         syncExactBalanceIfAccountMatches(
                             accountName = updated.accountName,
                             cardTail = updated.cardTail,
-                            platform = updated.txPlatform(),
+                            platform = inferPlatformFromAccount(updated.accountName),
                             exactBalanceCents = exactBalance
                         )
                     }
@@ -370,11 +396,15 @@ class LedgerRepository(
                 is DeduplicationDecision.MergeWithExisting -> {
                     val existing = transactionDao.getById(decision.existingId)
                     if (existing != null) {
+                        val normalizedMergedAccount = normalizeAccountName(decision.mergedAccountHint, existing.txPlatform())
+                        val mergedSources = (existing.sourceSet() + decision.addedSource)
+                            .joinToString(",") { it.name }
                         transactionDao.update(
                             existing.copy(
                                 merchant = decision.mergedMerchant,
-                                accountName = decision.mergedAccountHint,
-                                balanceAfterCents = decision.mergedBalanceAfterCents ?: existing.balanceAfterCents
+                                accountName = normalizedMergedAccount,
+                                balanceAfterCents = decision.mergedBalanceAfterCents ?: existing.balanceAfterCents,
+                                captureSources = mergedSources
                             )
                         )
                         mergedCount++
@@ -529,12 +559,13 @@ class LedgerRepository(
 
             for (merge in report.toMerge) {
                 val existingEntity = transactionDao.getById(merge.existingId) ?: continue
+                val normalizedMergedAccount = normalizeAccountName(merge.mergedAccountHint, existingEntity.txPlatform())
                 val mergedSources = (existingEntity.sourceSet() + merge.addedSource)
                     .joinToString(",") { it.name }
                 transactionDao.update(
                     existingEntity.copy(
                         merchant = merge.mergedMerchant,
-                        accountName = merge.mergedAccountHint,
+                        accountName = normalizedMergedAccount,
                         tradeNo = merge.mergedTradeNo,
                         cardTail = merge.mergedCardTail,
                         captureSources = mergedSources

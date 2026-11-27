@@ -18,6 +18,7 @@ data class AppSettings(
     val overlayConfirmEnabled: Boolean = true,
     val overlayTimeoutSeconds: Int = 5,
     val smsCaptureEnabled: Boolean = true,
+    val kindaFallbackOcrEnabled: Boolean = true,
     val foregroundGuardEnabled: Boolean = true,
     val excludeFromRecents: Boolean = true,
     val debugVerboseCaptureLog: Boolean = false,
@@ -44,6 +45,7 @@ class AppSettingsStore(private val context: Context) {
         val OVERLAY_CONFIRM = booleanPreferencesKey("overlay_confirm_enabled")
         val OVERLAY_TIMEOUT_SEC = intPreferencesKey("overlay_timeout_seconds")
         val SMS_CAPTURE = booleanPreferencesKey("sms_capture_enabled")
+        val KINDA_FALLBACK_OCR = booleanPreferencesKey("kinda_fallback_ocr_enabled")
         val FOREGROUND_GUARD = booleanPreferencesKey("foreground_guard_enabled")
         val EXCLUDE_FROM_RECENTS = booleanPreferencesKey("exclude_from_recents")
         val DEBUG_VERBOSE_LOG = booleanPreferencesKey("debug_verbose_capture_log")
@@ -71,6 +73,7 @@ class AppSettingsStore(private val context: Context) {
             overlayConfirmEnabled = prefs[Keys.OVERLAY_CONFIRM] ?: true,
             overlayTimeoutSeconds = (prefs[Keys.OVERLAY_TIMEOUT_SEC] ?: 5).coerceIn(3, 15),
             smsCaptureEnabled = prefs[Keys.SMS_CAPTURE] ?: true,
+            kindaFallbackOcrEnabled = prefs[Keys.KINDA_FALLBACK_OCR] ?: true,
             foregroundGuardEnabled = prefs[Keys.FOREGROUND_GUARD] ?: true,
             excludeFromRecents = prefs[Keys.EXCLUDE_FROM_RECENTS] ?: true,
             debugVerboseCaptureLog = prefs[Keys.DEBUG_VERBOSE_LOG] ?: false,
@@ -103,6 +106,10 @@ class AppSettingsStore(private val context: Context) {
 
     suspend fun setSmsCaptureEnabled(enabled: Boolean) {
         context.settingsDataStore.edit { it[Keys.SMS_CAPTURE] = enabled }
+    }
+
+    suspend fun setKindaFallbackOcrEnabled(enabled: Boolean) {
+        context.settingsDataStore.edit { it[Keys.KINDA_FALLBACK_OCR] = enabled }
     }
 
     suspend fun setForegroundGuardEnabled(enabled: Boolean) {

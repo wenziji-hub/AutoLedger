@@ -30,8 +30,13 @@ object AccessibilityScreenParser {
         "请输入支付密码", "验证指纹", "使用指纹支付", "面容支付", "确认支付", "确认付款",
         "立即支付", "立即付款", "去付款", "选择付款方式", "总资产",
         "余额宝总金额", "账单列表", "月账单", "收支分析", "预算设置", "忘记密码",
-        "待确认收款", "确认收款", "待你收款", "1天内未确认，将退还给对方", "立即退还",
-        "添加转账说明", "已自动入账", "撤销误记", "防漏守护", "未加锁", "已加锁"
+        "待你确认收款", "待你收款", "1天内未确认，将退还给对方", "1天内未确认", "立即退还",
+        "添加转账说明", "塞钱进红包", "转账金额",
+        "已自动入账", "撤销误记", "防漏守护", "未加锁", "已加锁"
+    )
+
+    private val exactPrePaymentBlockers = setOf(
+        "待确认收款", "确认收款", "收款"
     )
 
     private val uiNoiseTokens = setOf(
@@ -39,20 +44,60 @@ object AccessibilityScreenParser {
         "收款成功", "已收款", "你已收款", "已支付", "已存入零钱", "查看账单", "查看详情",
         "账单详情", "微信支付", "支付宝", "支付方式", "付款方式", "当前状态",
         "收款方", "商户全称", "商户名称", "商品说明", "商品", "交易单号", "订单号", "商户单号",
-        "支付时间", "创建时间", "转账时间", "收款时间", "收钱时间", "实付", "实付金额", "付款金额", "收款金额",
+        "支付时间", "创建时间", "转账时间", "收款时间", "收钱时间", "退还时间", "退款时间",
+        "实付", "实付金额", "付款金额", "收款金额", "退款金额", "退还金额",
         "金额", "优惠", "立减", "摇一摇", "金币", "支付有礼", "推荐", "去看看", "联系商户",
         "对订单有疑惑", "开发票", "再来一单", "继续付款", "查看零钱", "立即查看", "查看余额",
         "￥", "¥", "元", "收起", "展开", "更多", "分享", "全部", "已存入零钱，可直接消费",
         "你已收款，资金已存入零钱", "资金已存入零钱", "收款到账通知", "收款到账", "微信收款助手",
         "二维码收款", "个人收钱", "保存收款码", "设置金额", "收款记录", "记账本",
         "扫一扫向我付钱", "无需加好友，扫二维码向我付钱", "微信收款", "收款小账本",
-        "已送达", "淘", "账单详情青", "转账", "微信转账"
+        "已送达", "淘", "账单详情青", "转账", "微信转账", "已退还", "已被退还", "已退回零钱"
     )
 
     private val namedRecipientAcceptedRegex = Regex("""^([^\s:：,，|]{1,20}?)(?:已收钱|已收款)$""")
-    private val pendingRecipientRegex = Regex("""^待([^\s:：,，|]{1,20}?)(?:确认)?(?:收款|收钱)$""")
-    private val ocrPaySuccessRegex = Regex("""^[O0Q✓✔√○●\s|]*(?:支付成功|付款成功|已完成支付)$""")
+    private val namedRecipientRefundedRegex = Regex("""^([^\s:：,，|]{1,20}?)(?:已退还|已被退还)$""")
+    private val pendingRecipientRegex = Regex("""^待([^:：,，|]{1,24}?)(?:确认)?(?:收款|收钱)$""")
+    private val ocrPaySuccessRegex = Regex("""^[\p{P}\p{S}A-Za-z0-9\s]{0,4}(?:支付成功|付款成功|已完成支付)$""")
+    private val maskedRealNameSuffixRegex = Regex("""\s*[（(]\*+[^)）]{1,4}[)）]$""")
     private val cnDateTimeRegex = Regex("""(\d{4})年(\d{1,2})月(\d{1,2})日\s*(\d{1,2}):(\d{2})(?::(\d{2}))?""")
+    private val isoDateTimeRegex = Regex("""(\d{4})[-/](\d{1,2})[-/](\d{1,2})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?""")
+    private val monthDayDateRegex = Regex("""(\d{1,2})月(\d{1,2})日\s+(\d{1,2}):(\d{2})""")
+    private val ocrDecimalWithORegex = Regex("""^([+-]?[¥￥Yy羊]?\s*)([\d,Oo]+\.[\dOo]{1,2})(\s*元?)$""")
+    private val groupRedPacketTotalRegex = Regex("""共\s*[¥￥]?\d""")
+
+    fun isPrePaymentBlockerScreen(screenTexts: List<String>): Boolean {
+        val tokens = screenTexts
+            .flatMap { it.replace('\u00A0', ' ').split('\n') }
+            .map { normalizeOcrTextNoise(it) }
+            .filter { it.isNotEmpty() }
+        if (tokens.isEmpty()) return false
+        if (prePaymentOrOverviewBlockers.any { blocker -> tokens.any { it.contains(blocker) } }) {
+            return true
+        }
+        val hasPaySuccess = tokens.any { ocrPaySuccessRegex.matches(it) || it.startsWith("已支付") }
+        if (!hasPaySuccess && exactPrePaymentBlockers.any { blocker -> tokens.any { it == blocker } }) {
+            return true
+        }
+        return false
+    }
+
+    fun isTransferAcceptPendingScreen(screenTexts: List<String>): Boolean {
+        val tokens = screenTexts
+            .flatMap { it.replace('\u00A0', ' ').split('\n') }
+            .map { normalizeOcrTextNoise(it) }
+            .filter { it.isNotEmpty() }
+        if (tokens.isEmpty()) return false
+        val hasPaySuccess = tokens.any { ocrPaySuccessRegex.matches(it) || it.startsWith("已支付") }
+        if (hasPaySuccess) return false
+        return tokens.any {
+            it == "确认收款" ||
+                it == "待确认收款" ||
+                it.contains("待你确认收款") ||
+                it.contains("待你收款") ||
+                it.contains("1天内未确认，将退还给对方")
+        }
+    }
 
     fun isPotentiallyPayScreen(event: RawAccessibilityEvent): Boolean {
         val cls = event.className.lowercase()
@@ -80,21 +125,32 @@ object AccessibilityScreenParser {
             joined.contains("支付宝到账") ||
             joined.contains("已转入余额") ||
             joined.contains("退款成功") ||
+            joined.contains("已退还") ||
+            joined.contains("己退还") ||
+            joined.contains("已退回零钱") ||
             joined.contains("账单详情")
     }
 
-    fun parse(event: RawAccessibilityEvent): ParsedTransaction? {
+    fun parse(
+        event: RawAccessibilityEvent,
+        captureSource: CaptureSource = CaptureSource.ACCESSIBILITY
+    ): ParsedTransaction? {
         if (event.packageName !in SUPPORTED_PACKAGES) return null
 
-        // Never parse chat room screens or transfer amount input screens
+        // Never parse chat room screens or transfer/red-packet prepare screens directly
         val clsSimple = event.className.substringAfterLast('.').lowercase()
         if (clsSimple == "chattingmainui" || clsSimple == "chattingui" ||
-            clsSimple == "launcherui" || clsSimple == "remittanceui"
+            clsSimple == "launcherui" || clsSimple == "remittanceui" ||
+            clsSimple == "remittanceadapterui" || clsSimple == "remittancebaseui" ||
+            clsSimple == "remittanceosui" || clsSimple == "remittancebusiui" ||
+            clsSimple == "remittancef2fdynamiccodeui" ||
+            (clsSimple.contains("luckymoney") && clsSimple.contains("prepare"))
         ) {
             return null
         }
 
         val rawTokens = event.screenTexts
+            .flatMap { it.replace('\u00A0', ' ').split('\n') }
             .map { normalizeOcrTextNoise(it) }
             .filter { it.isNotEmpty() }
 
@@ -115,9 +171,13 @@ object AccessibilityScreenParser {
         if (prePaymentOrOverviewBlockers.any { blocker -> tokens.any { it.contains(blocker) } }) {
             return null
         }
+        val hasExplicitPaySuccess = tokens.any { ocrPaySuccessRegex.matches(it) || it.startsWith("已支付") }
+        if (!hasExplicitPaySuccess && exactPrePaymentBlockers.any { blocker -> tokens.any { it == blocker } }) {
+            return null
+        }
 
-        return when (event.packageName) {
-            PACKAGE_WECHAT -> parseWeChatScreen(tokens, joined, event.timestampMillis)
+        val parsed = when (event.packageName) {
+            PACKAGE_WECHAT -> parseWeChatScreen(tokens, joined, event.timestampMillis, clsSimple)
             PACKAGE_ALIPAY -> parseAlipayScreen(tokens, joined, event.timestampMillis)
             PACKAGE_UNIONPAY -> parseGenericPayScreen(tokens, joined, PaymentPlatform.UNIONPAY, "云闪付", event.timestampMillis)
             PACKAGE_MEITUAN -> parseGenericPayScreen(tokens, joined, PaymentPlatform.MEITUAN, "美团支付", event.timestampMillis)
@@ -125,15 +185,16 @@ object AccessibilityScreenParser {
             PACKAGE_PDD -> parseGenericPayScreen(tokens, joined, PaymentPlatform.OTHER, "拼多多", event.timestampMillis)
             else -> null
         }
+        return parsed?.copy(captureSource = captureSource)
     }
 
     /**
      * Fixes real-world Chinese OCR confusions observed on WeChat 8.0.x:
      * - "己" misread for "已" ("孙奇远己收款" -> "孙奇远已收款", "己存入零钱" -> "已存入零钱")
      * - Leading/trailing stray vertical pipes "|转账时间" -> "转账时间"
-     * - Letter "O" misread for digit "0" in currency ("YO.01" -> "¥0.01", "O.01" -> "0.01")
+     * - Letter "O" misread for digit "0" in currency ("YO.01" -> "¥0.01", "O.01" -> "0.01", "1O.5O" -> "10.50")
      */
-    internal fun normalizeOcrTextNoise(raw: String): String {
+    fun normalizeOcrTextNoise(raw: String): String {
         var s = raw.replace('\u00A0', ' ').trim()
         s = s.trimStart('|', '｜').trimEnd('|', '｜').trim()
         // Fix Chinese OCR 己/已 confusion in payment keywords
@@ -145,9 +206,15 @@ object AccessibilityScreenParser {
             .replace("己被领取", "已被领取")
             .replace("己到账", "已到账")
             .replace("己退款", "已退款")
-        // Fix OCR O/0 confusion in decimal money tokens like "YO.01" or "O.01"
-        s = Regex("""^([+-]?[¥￥Yy羊]?)\s*[Oo]\.(\d{1,2})$""").replace(s) { m ->
-            "${m.groupValues[1]}0.${m.groupValues[2]}"
+            .replace("己退还", "已退还")
+            .replace("己退回", "已退回")
+            .replace("己过期", "已过期")
+        // Fix OCR O/0 confusion in decimal money tokens like "YO.01", "O.01", "￥1O.00", "12.5O"
+        ocrDecimalWithORegex.matchEntire(s)?.let { m ->
+            val num = m.groupValues[2]
+            if (num.any { it.isDigit() } && (num.contains('O') || num.contains('o'))) {
+                s = "${m.groupValues[1]}${num.replace('O', '0').replace('o', '0')}${m.groupValues[3]}"
+            }
         }
         return s.trim()
     }
@@ -192,18 +259,33 @@ object AccessibilityScreenParser {
             subject !in setOf("你", "我", "微信支付", "微信", "二维码", "收款码")
     }
 
+    private fun isNamedOtherRefunded(token: String): Boolean {
+        val m = namedRecipientRefundedRegex.matchEntire(token.trim()) ?: return false
+        val subject = m.groupValues[1].trim()
+        return subject.isNotEmpty() &&
+            subject !in setOf("你", "我", "微信支付", "微信")
+    }
+
     private fun extractNamedRecipient(tokens: List<String>): String? {
         for (t in tokens) {
             namedRecipientAcceptedRegex.matchEntire(t.trim())?.let { m ->
-                val subject = m.groupValues[1].trim()
+                val subject = m.groupValues[1].trim().replace(maskedRealNameSuffixRegex, "").trim()
                 if (subject.isNotEmpty() &&
                     subject !in setOf("你", "我", "对方", "朋友", "微信支付", "微信", "二维码", "收款码")
                 ) {
                     return subject
                 }
             }
+            namedRecipientRefundedRegex.matchEntire(t.trim())?.let { m ->
+                val subject = m.groupValues[1].trim().replace(maskedRealNameSuffixRegex, "").trim()
+                if (subject.isNotEmpty() &&
+                    subject !in setOf("你", "我", "对方", "朋友", "微信支付", "微信")
+                ) {
+                    return subject
+                }
+            }
             pendingRecipientRegex.matchEntire(t.trim())?.let { m ->
-                val subject = m.groupValues[1].trim()
+                val subject = m.groupValues[1].trim().replace(maskedRealNameSuffixRegex, "").trim()
                 if (subject.isNotEmpty() && subject !in setOf("你", "对方", "朋友")) {
                     return subject
                 }
@@ -212,8 +294,59 @@ object AccessibilityScreenParser {
         return null
     }
 
-    private fun parseWeChatScreen(tokens: List<String>, joined: String, timestampMillis: Long): ParsedTransaction? {
-        // Distinguish "对方已收款 / 孙奇远已收款 / 已被接收 / 已被领取 / 发出的红包" (YOU sent money => EXPENSE)
+    private fun parseWeChatScreen(
+        tokens: List<String>,
+        joined: String,
+        timestampMillis: Long,
+        clsSimple: String = ""
+    ): ParsedTransaction? {
+        // Never record when YOU returned someone else's incoming transfer (money never entered your wallet!)
+        if (tokens.any { it.contains("你已退还") || it.contains("已退还给") }) {
+            return null
+        }
+
+        val hasStoredToWallet = tokens.any {
+            it.contains("已存入零钱") || it.contains("资金已存入零钱") || it.contains("存入零钱") || it.contains("可直接消费")
+        }
+
+        // Red packet detail screens (`LuckyMoneyDetailUI` / `XXX的红包` / `发出的红包` / `N个红包共...`):
+        // ONLY valid for INCOME when `已存入零钱` / `可直接消费` is present!
+        // Viewing someone else's finished/empty red packet (`已领完` without `已存入零钱`) or re-viewing your own
+        // sent red packet (`发出的红包` / `已被领取`) MUST ALWAYS return null (never emit a fake EXPENSE!).
+        val isRedPacketDetailScreen = clsSimple.contains("luckymoney") ||
+            tokens.any {
+                it.endsWith("的红包") ||
+                    it.contains("发出的红包") ||
+                    it.contains("个红包共") ||
+                    it.contains("手气最佳") ||
+                    (it.contains("微信红包") && (hasStoredToWallet || it.contains("已领完") || tokens.any { t -> t.contains("已领完") || t.contains("被抢光") }))
+            }
+        if (isRedPacketDetailScreen) {
+            if (!hasStoredToWallet) {
+                return null
+            }
+            // Reject viewing historical red packet details (check newest claim timestamp, including same-day HH:mm!)
+            if (hasHistoricalRedPacketTimestamp(tokens, timestampMillis)) {
+                return null
+            }
+            val rpAmount = extractRedPacketIncomeAmount(tokens) ?: extractScreenAmount(tokens) ?: return null
+            val merchant = tokens.firstOrNull { it.endsWith("的红包") }?.take(32)
+                ?: extractMerchantFromTokens(tokens, listOf("来自", "付款方"), "微信红包")
+            return ParsedTransaction(
+                amountCents = rpAmount,
+                type = TransactionType.INCOME,
+                platform = PaymentPlatform.WECHAT,
+                captureSource = CaptureSource.ACCESSIBILITY,
+                merchant = merchant,
+                accountHint = "微信零钱",
+                note = "微信抢红包收入",
+                occurredAtMillis = timestampMillis,
+                confidence = 0.96f,
+                rawSummary = tokens.take(10).joinToString(" | ").take(160)
+            )
+        }
+
+        // Distinguish "对方已收款 / 孙奇远已收款 / 已被接收" (YOU sent money => EXPENSE)
         // from "你已收款 / 已存入零钱 / 收款到账" (YOU received money => INCOME)
         val recipientAcceptedYourTransfer = tokens.any {
             it.contains("对方已收款") ||
@@ -222,9 +355,7 @@ object AccessibilityScreenParser {
                 it.contains("朋友已收钱") ||
                 it.contains("已被接收") ||
                 it.contains("已被领取") ||
-                it.contains("已领完") ||
                 it.contains("已领取你的") ||
-                it.contains("发出的红包") ||
                 isNamedOtherAccepted(it)
         }
 
@@ -238,10 +369,24 @@ object AccessibilityScreenParser {
                 it.contains("待朋友确认收款") ||
                 pendingRecipientRegex.matches(it)
         }
-        val hasStoredToWallet = tokens.any {
-            it.contains("已存入零钱") || it.contains("资金已存入零钱") || it.contains("存入零钱") || it.contains("可直接消费")
+        val hasRefundMarker = tokens.any {
+            it.contains("已全额退款") ||
+                it.contains("已退款") ||
+                it == "退款成功" ||
+                it.contains("已退回零钱") ||
+                it.contains("退回零钱") ||
+                it.contains("已退回支付账户") ||
+                it.contains("对方已退还") ||
+                it.contains("朋友已退还") ||
+                it.contains("已被退还") ||
+                it.contains("过期退还") ||
+                it.contains("24小时未收款，已退还") ||
+                isNamedOtherRefunded(it) ||
+                (it == "已退还" && tokens.any { t -> t.contains("退还时间") || t.contains("退回") })
         }
-        val hasIncomeMarker = !recipientAcceptedYourTransfer && !hasTransferSent && tokens.any {
+        val isQrCollectScreen = clsSimple == "collectmainui" ||
+            tokens.any { t -> t.contains("二维码收款") || t.contains("收款助手") || t.contains("个人收钱") || t.contains("扫一扫向我付钱") }
+        val hasIncomeMarker = !recipientAcceptedYourTransfer && !hasTransferSent && !hasRefundMarker && tokens.any {
             it.contains("你已收款") ||
                 it.contains("你已收钱") ||
                 it.contains("已存入零钱") ||
@@ -254,12 +399,9 @@ object AccessibilityScreenParser {
                 it.contains("收到转账") ||
                 it.contains("向你付款") ||
                 it == "收款成功" ||
-                ((it == "已收款" || it == "已收钱") &&
-                    (hasStoredToWallet || tokens.any { t -> t.contains("二维码收款") || t.contains("收款助手") || t.contains("个人收钱") })) ||
+                ((it == "已收款" || it == "已收钱") && (hasStoredToWallet || isQrCollectScreen)) ||
+                (isQrCollectScreen && (it == "已付款" || it.startsWith("已付款"))) ||
                 (it == "收款时间" && hasStoredToWallet)
-        }
-        val hasRefundMarker = tokens.any {
-            it.contains("已全额退款") || it.contains("已退款") || it == "退款成功"
         }
         val isBillDetail = tokens.any { it == "微信支付凭证" || it == "账单详情" || it == "当前状态" }
 
@@ -268,8 +410,10 @@ object AccessibilityScreenParser {
         }
 
         if (isBillDetail && !hasPaySuccess && !hasTransferSent && !hasIncomeMarker && !hasRefundMarker) {
-            val statusVal = findValueAfterKeys(tokens, listOf("当前状态", "交易状态")) ?: return null
-            if (!statusVal.contains("成功") && !statusVal.contains("已存入") && !statusVal.contains("已收钱") && !statusVal.contains("已收款") && !statusVal.contains("已退款")) {
+            val statusVal = findValueAfterKeys(tokens, listOf("当前状态", "交易状态"), skipUiNoise = false) ?: return null
+            if (!statusVal.contains("成功") && !statusVal.contains("已存入") && !statusVal.contains("已收钱") &&
+                !statusVal.contains("已收款") && !statusVal.contains("已退款") && !statusVal.contains("已退还")
+            ) {
                 return null
             }
         }
@@ -292,18 +436,16 @@ object AccessibilityScreenParser {
             }
         }
 
-        // On RemittanceDetailUI, if an embedded transfer/receipt timestamp is clearly in the past (> 30 min ago),
-        // avoid re-recording old historical transfers that the user only opened to view details.
-        val remitKeyTimeStr = if (type == TransactionType.INCOME) {
-            findValueAfterKeys(tokens, listOf("收款时间", "收钱时间", "转账时间"))
-        } else if (recipientAcceptedYourTransfer) {
-            findValueAfterKeys(tokens, listOf("转账时间", "收款时间", "收钱时间"))
-        } else {
-            null
+        // On RemittanceDetailUI / Bill Detail screens, if an embedded transaction timestamp is clearly in the past (> 30 min ago),
+        // reject it so opening old transfer details or old bills never creates duplicate records.
+        val embeddedTimeStr = when (type) {
+            TransactionType.INCOME -> findValueAfterKeys(tokens, listOf("收款时间", "收钱时间", "转账时间", "支付时间", "创建时间"))
+            TransactionType.REFUND -> findValueAfterKeys(tokens, listOf("退还时间", "退款时间", "转账时间", "支付时间", "创建时间"))
+            else -> findValueAfterKeys(tokens, listOf("支付时间", "转账时间", "收款时间", "收钱时间", "创建时间"))
         }
-        val remitMillis = remitKeyTimeStr?.let { parseChineseDateTimeMillis(it) }
-        if (remitMillis != null) {
-            val pastAgeMs = timestampMillis - remitMillis
+        val embeddedMillis = embeddedTimeStr?.let { parseEmbeddedDateTimeMillis(it) }
+        if (embeddedMillis != null) {
+            val pastAgeMs = timestampMillis - embeddedMillis
             if (pastAgeMs > 30 * 60 * 1000L) {
                 return null
             }
@@ -312,18 +454,18 @@ object AccessibilityScreenParser {
         val tradeNo = findValueAfterKeys(tokens, listOf("交易单号", "商户单号"))
             ?: AmountExtractor.extractTradeNo(joined)
 
-        val accountHint = findValueAfterKeys(tokens, listOf("支付方式", "付款方式", "收款方式"))
+        val accountHint = findValueAfterKeys(tokens, listOf("支付方式", "付款方式", "收款方式", "退回方式"))
             ?: inferWeChatAccount(tokens, type)
 
         val cardTail = AmountExtractor.extractCardTail(accountHint) ?: AmountExtractor.extractCardTail(joined)
 
-        val merchant = extractNamedRecipient(tokens)?.takeIf { type == TransactionType.EXPENSE }
+        val merchant = extractNamedRecipient(tokens)?.takeIf { type == TransactionType.EXPENSE || type == TransactionType.REFUND }
             ?: extractMerchantFromTokens(
                 tokens = tokens,
                 preferredKeys = if (type == TransactionType.INCOME) {
                     listOf("付款方", "付款人", "来自", "收款方备注", "对方", "备注")
                 } else {
-                    listOf("收款方", "商户全称", "商户名称", "商品", "对方")
+                    listOf("收款方", "商户全称", "商户名称", "退款商家", "商品", "对方")
                 },
                 fallback = when (type) {
                     TransactionType.INCOME -> when {
@@ -332,7 +474,7 @@ object AccessibilityScreenParser {
                         joined.contains("转账") -> "微信转账收款"
                         else -> "微信收款"
                     }
-                    TransactionType.REFUND -> "微信退款"
+                    TransactionType.REFUND -> if (joined.contains("转账") || joined.contains("退还")) "微信转账退还" else "微信退款"
                     TransactionType.TRANSFER -> "微信零钱划转"
                     TransactionType.EXPENSE -> if (hasTransferSent) "微信转账" else "微信支付"
                 }
@@ -347,27 +489,97 @@ object AccessibilityScreenParser {
             accountHint = accountHint,
             tradeNo = tradeNo,
             cardTail = cardTail,
-            occurredAtMillis = remitMillis ?: timestampMillis,
+            occurredAtMillis = embeddedMillis ?: timestampMillis,
             confidence = if (tradeNo != null) 0.98f else 0.95f,
             rawSummary = tokens.take(10).joinToString(" | ").take(160)
         )
     }
 
-    private fun parseChineseDateTimeMillis(raw: String): Long? {
-        val m = cnDateTimeRegex.find(raw) ?: return null
-        return try {
-            val ldt = LocalDateTime.of(
-                m.groupValues[1].toInt(),
-                m.groupValues[2].toInt(),
-                m.groupValues[3].toInt(),
-                m.groupValues[4].toInt(),
-                m.groupValues[5].toInt(),
-                m.groupValues[6].toIntOrNull() ?: 0
-            )
-            ldt.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
-        } catch (_: Exception) {
-            null
+    private fun extractRedPacketIncomeAmount(tokens: List<String>): Long? {
+        val storedIdx = tokens.indexOfFirst {
+            it.contains("已存入零钱") || it.contains("资金已存入零钱") || it.contains("可直接消费")
         }
+        if (storedIdx > 0) {
+            for (i in (storedIdx - 1) downTo maxOf(0, storedIdx - 4)) {
+                val t = tokens[i]
+                if (t.contains("共") || t.contains("优惠")) continue
+                AmountExtractor.extractStandaloneAmountCents(t)?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun hasHistoricalRedPacketTimestamp(tokens: List<String>, nowMillis: Long): Boolean {
+        val zone = ZoneId.systemDefault()
+        val nowDate = java.time.Instant.ofEpochMilli(nowMillis).atZone(zone).toLocalDate()
+        val foundTimestamps = mutableListOf<Long>()
+
+        for (t in tokens) {
+            if (t.contains("昨天") || t.contains("前天")) {
+                val daysAgo = if (t.contains("前天")) 2L else 1L
+                foundTimestamps.add(nowMillis - daysAgo * 24 * 60 * 60 * 1000L)
+                continue
+            }
+            parseEmbeddedDateTimeMillis(t)?.let { ts ->
+                foundTimestamps.add(ts)
+                continue
+            }
+            monthDayDateRegex.find(t)?.let { m ->
+                val month = m.groupValues[1].toIntOrNull() ?: return@let
+                val day = m.groupValues[2].toIntOrNull() ?: return@let
+                val hour = m.groupValues[3].toIntOrNull() ?: return@let
+                val minute = m.groupValues[4].toIntOrNull() ?: return@let
+                val year = if (month > nowDate.monthValue + 1) nowDate.year - 1 else nowDate.year
+                runCatching {
+                    LocalDateTime.of(year, month, day, hour, minute).atZone(zone).toInstant().toEpochMilli()
+                }.getOrNull()?.let { foundTimestamps.add(it) }
+                continue
+            }
+            // Also check same-day HH:mm claim timestamps on LuckyMoneyDetailUI!
+            WeChatPayServiceCardTracker.parseTodayDividerMillis(t, nowMillis, zone)?.let { todayTs ->
+                // If an HH:mm claim time appears >10 min in the future, it belongs to yesterday (re-viewing old packet)
+                val adjusted = if (todayTs > nowMillis + 10 * 60 * 1000L) {
+                    todayTs - 24 * 60 * 60 * 1000L
+                } else {
+                    todayTs
+                }
+                foundTimestamps.add(adjusted)
+            }
+        }
+
+        if (foundTimestamps.isEmpty()) return false
+        // In a group red packet sent yesterday where YOU just claimed the last piece now,
+        // earlier rows show "昨天" while YOUR row shows a fresh time -> check the NEWEST timestamp!
+        val newestMillis = foundTimestamps.maxOrNull() ?: return false
+        return (nowMillis - newestMillis) > 30 * 60 * 1000L
+    }
+
+    private fun parseEmbeddedDateTimeMillis(raw: String): Long? {
+        cnDateTimeRegex.find(raw)?.let { m ->
+            return runCatching {
+                LocalDateTime.of(
+                    m.groupValues[1].toInt(),
+                    m.groupValues[2].toInt(),
+                    m.groupValues[3].toInt(),
+                    m.groupValues[4].toInt(),
+                    m.groupValues[5].toInt(),
+                    m.groupValues[6].toIntOrNull() ?: 0
+                ).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+            }.getOrNull()
+        }
+        isoDateTimeRegex.find(raw)?.let { m ->
+            return runCatching {
+                LocalDateTime.of(
+                    m.groupValues[1].toInt(),
+                    m.groupValues[2].toInt(),
+                    m.groupValues[3].toInt(),
+                    m.groupValues[4].toInt(),
+                    m.groupValues[5].toInt(),
+                    m.groupValues[6].toIntOrNull() ?: 0
+                ).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+            }.getOrNull()
+        }
+        return null
     }
 
     private fun parseAlipayScreen(tokens: List<String>, joined: String, timestampMillis: Long): ParsedTransaction? {
@@ -479,7 +691,7 @@ object AccessibilityScreenParser {
     }
 
     private fun extractScreenAmount(tokens: List<String>): Long? {
-        val labeled = findValueAfterKeys(tokens, listOf("实付金额", "实付", "付款金额", "支付金额", "收款金额"))
+        val labeled = findValueAfterKeys(tokens, listOf("实付金额", "实付", "付款金额", "支付金额", "收款金额", "退款金额", "退还金额"))
         if (labeled != null) {
             AmountExtractor.extractStandaloneAmountCents(labeled)?.let { return it }
             AmountExtractor.extractPrimaryAmountCents(labeled)?.let { return it }
@@ -488,29 +700,49 @@ object AccessibilityScreenParser {
         for (i in tokens.indices) {
             val token = tokens[i]
             val prev = tokens.getOrNull(i - 1) ?: ""
-            if (token.contains("优惠") || token.contains("立减") || token.contains("原价") || token.contains("共计") ||
-                prev.contains("优惠") || prev.contains("立减") || prev.contains("原价") ||
-                prev.contains("余额") || prev.contains("汇总") || prev.contains("共计")
-            ) {
+            if (isNonPaymentAmountContext(token) || isNonPaymentAmountContext(prev)) {
                 continue
             }
             AmountExtractor.extractStandaloneAmountCents(token)?.let { return it }
         }
 
         for (token in tokens) {
-            if (token.contains("优惠") || token.contains("立减") || token.contains("余额") || token.contains("共计")) continue
+            if (isNonPaymentAmountContext(token)) continue
             AmountExtractor.extractPrimaryAmountCents(token)?.let { return it }
         }
         return null
     }
 
-    private fun findValueAfterKeys(tokens: List<String>, keys: List<String>): String? {
+    private fun isNonPaymentAmountContext(token: String): Boolean {
+        return token.contains("优惠") ||
+            token.contains("立减") ||
+            token.contains("原价") ||
+            token.contains("共计") ||
+            token.contains("汇总") ||
+            token.contains("余额") ||
+            token.contains("剩余") ||
+            token.contains("免单") ||
+            token.contains("立减金") ||
+            token.contains("优惠券") ||
+            token.contains("最高") ||
+            token.contains("抽奖") ||
+            token.contains("金币") ||
+            token.contains("红包雨") ||
+            token.contains("个红包") ||
+            groupRedPacketTotalRegex.containsMatchIn(token)
+    }
+
+    private fun findValueAfterKeys(
+        tokens: List<String>,
+        keys: List<String>,
+        skipUiNoise: Boolean = true
+    ): String? {
         for (i in tokens.indices) {
             val token = tokens[i].trim()
             for (key in keys) {
                 if (token == key || token == "$key:" || token == "$key：") {
                     val next = tokens.getOrNull(i + 1)?.trim()
-                    if (!next.isNullOrBlank() && next !in uiNoiseTokens) {
+                    if (!next.isNullOrBlank() && (!skipUiNoise || next !in uiNoiseTokens)) {
                         return next
                     }
                 } else if (token.startsWith("$key:") || token.startsWith("$key：")) {
@@ -545,6 +777,9 @@ object AccessibilityScreenParser {
                 token !in uiNoiseTokens &&
                 AmountExtractor.extractStandaloneAmountCents(token) == null &&
                 !token.matches(Regex("""^\d{4}[-/年]\d{1,2}.*""")) &&
+                !token.matches(Regex("""^\d{1,2}:\d{2}(?:\s+.*)?$""")) &&
+                !token.matches(Regex("""^(?:5G|4G|3G|WiFi|WLAN|HD|VoLTE|VPN|NFC|中国移动|中国联通|中国电信|中国广电).*$""", RegexOption.IGNORE_CASE)) &&
+                !token.matches(Regex("""^[\p{P}\p{S}\d\s]+$""")) &&
                 !token.matches(Regex("""^[0-9A-Za-z_-]{16,}$""")) &&
                 !token.contains("储蓄卡") &&
                 !token.contains("信用卡") &&
@@ -563,6 +798,8 @@ object AccessibilityScreenParser {
                 !token.contains("收款到账") &&
                 !token.contains("确认收款") &&
                 !token.contains("账单详情") &&
+                !token.contains("已送达") &&
+                !token.contains("正在配送") &&
                 !token.endsWith("头像")
         }
         return candidate?.let { cleanMerchantName(it) }?.takeIf { it.isNotBlank() } ?: fallback
@@ -586,7 +823,7 @@ object AccessibilityScreenParser {
             tokens.any { it.contains("零钱通") } -> "微信零钱通"
             tokens.any { it.contains("分付") } -> "微信分付"
             tokens.any { it.contains("亲属卡") } -> "微信亲属卡"
-            tokens.any { it.contains("零钱") } || type == TransactionType.INCOME -> "微信零钱"
+            tokens.any { it.contains("零钱") } || type == TransactionType.INCOME || type == TransactionType.REFUND -> "微信零钱"
             else -> "微信支付"
         }
     }

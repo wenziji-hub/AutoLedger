@@ -9,7 +9,7 @@ object AmountExtractor {
     )
 
     private val explicitCurrencyRegex = Regex(
-        """(?:[¥￥]|人民币|RMB|CNY)\s*([+-]?\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?|[+-]?\d+(?:\.\d{1,2})?)"""
+        """(?:[+-]\s*(?:[¥￥]|人民币|RMB|CNY)\s*(\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)|(?:[¥￥]|人民币|RMB|CNY)\s*([+-]?\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?|[+-]?\d+(?:\.\d{1,2})?))"""
     )
 
     private val yuanSuffixRegex = Regex(
@@ -21,11 +21,11 @@ object AmountExtractor {
     )
 
     private val keywordFollowedDecimalRegex = Regex(
-        """(?:收款|收钱|付款|支付|转账|到账|消费|扣款|支出|收入|退款|金额)[:：\s]*(\d{1,3}(?:,\d{3})*\.\d{1,2}|\d+\.\d{1,2})"""
+        """(?:收款|收钱|付款|支付|转账|到账|消费|扣款|支出|收入|退款|退还|金额)[:：\s]*(\d{1,3}(?:,\d{3})*\.\d{1,2}|\d+\.\d{1,2})"""
     )
 
     private val standaloneAmountRegex = Regex(
-        """^\s*[¥￥]?\s*([+-]?\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?|[+-]?\d+(?:\.\d{1,2})?)\s*元?\s*$"""
+        """^\s*(?:([+-])\s*[¥￥]?|[¥￥]\s*([+-]?))?\s*(\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)\s*元?\s*$"""
     )
 
     private val balanceValueRegex = Regex(
@@ -48,7 +48,8 @@ object AmountExtractor {
         }
 
         explicitCurrencyRegex.find(sanitized)?.let { match ->
-            MoneyFormat.parseYuanToCents(match.groupValues[1])?.let { return it }
+            val rawNum = match.groupValues[1].ifEmpty { match.groupValues[2] }
+            MoneyFormat.parseYuanToCents(rawNum)?.let { return it }
         }
 
         yuanSuffixRegex.find(sanitized)?.let { match ->
@@ -70,7 +71,7 @@ object AmountExtractor {
         val trimmed = token.trim()
         if (trimmed.isEmpty()) return null
         val match = standaloneAmountRegex.matchEntire(trimmed) ?: return null
-        val rawNumber = match.groupValues[1]
+        val rawNumber = match.groupValues[3]
         // Require either explicit currency symbol/yuan OR decimal digits to avoid mistaking counts/codes/years for money
         val hasCurrencyHint = trimmed.contains("¥") || trimmed.contains("￥") || trimmed.contains("元")
         val hasDecimal = rawNumber.contains(".")

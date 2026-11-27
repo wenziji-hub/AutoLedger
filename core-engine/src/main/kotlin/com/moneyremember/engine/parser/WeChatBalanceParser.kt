@@ -25,7 +25,8 @@ object WeChatBalanceParser {
 
     fun parse(event: RawAccessibilityEvent): List<AccountBalanceSync> {
         val rawTokens = event.screenTexts
-            .map { it.replace('\u00A0', ' ').trim() }
+            .flatMap { it.replace('\u00A0', ' ').split('\n') }
+            .map { it.trim() }
             .filter { it.isNotEmpty() }
         if (rawTokens.size < 2) return emptyList()
 

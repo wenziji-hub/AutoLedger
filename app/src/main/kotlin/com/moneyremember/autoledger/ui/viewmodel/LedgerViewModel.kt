@@ -338,6 +338,10 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch { settingsStore.setSmsCaptureEnabled(enabled) }
     }
 
+    fun toggleKindaFallbackOcr(enabled: Boolean) {
+        viewModelScope.launch { settingsStore.setKindaFallbackOcrEnabled(enabled) }
+    }
+
     fun toggleForegroundGuard(enabled: Boolean) {
         viewModelScope.launch {
             settingsStore.setForegroundGuardEnabled(enabled)

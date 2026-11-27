@@ -11,44 +11,61 @@ import com.moneyremember.autoledger.AutoLedgerApp
 import com.moneyremember.engine.model.RawAccessibilityEvent
 import com.moneyremember.engine.model.RawNotificationEvent
 import com.moneyremember.engine.parser.AccessibilityScreenParser
-import com.moneyremember.engine.parser.AmountExtractor
-import com.moneyremember.engine.parser.ChatBubbleSide
-import com.moneyremember.engine.parser.ChatRoomTransferSnapshot
-import com.moneyremember.engine.parser.ChatTransferBubble
-import com.moneyremember.engine.parser.WeChatChatTransferTracker
-import com.moneyremember.engine.parser.WeChatPayServiceCard
-import com.moneyremember.engine.parser.WeChatPayServiceCardTracker
-import com.moneyremember.engine.parser.WeChatPayServiceSnapshot
+import com.moneyremember.engine.parser.LauncherScreenMode
+import com.moneyremember.engine.parser.ScreenNodeInfo
+import com.moneyremember.engine.parser.WeChatBalanceParser
+import com.moneyremember.engine.parser.WeChatScreenLayoutExtractor
+import com.moneyremember.engine.parser.WeChatWalletDetailParser
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlin.math.abs
 
 /**
- * Pure-Accessibility capture engine (ZERO OCR, ZERO screenshots) focused on complete 微信零钱 coverage:
+ * Full-coverage WeChat 零钱 & multi-platform Accessibility capture engine:
  *
- * 1. WeChat 1-on-1 Chat Room (`ChattingMainUI`, peer != 微信支付):
- *    Extracts geometrically positioned transfer bubbles (LEFT/RIGHT via avatar & card coordinates + status)
- *    for real-time friend transfer INCOME & EXPENSE capture with zero false positives on old history.
- * 2. WeChat Pay Service Account Chat (`ChattingMainUI`, peer == 微信支付 / 微信收款助手):
- *    Extracts native voucher cards (`微信支付凭证`, `收款到账通知`, `扣费凭证`, `退款到账通知`, `零钱提现到账`)
- *    covering QR scan pay, barcode pay, QR receive, mini-programs, auto-debits, and refunds.
- * 3. Deep Traversal (`maxDepth = 48`, `maxNodes = 600`) for Payment Results, Red Packets, QR Receipt Pages,
- *    Wallet Balance Pages, and 「零钱明细」 Incremental Sync Pages.
+ * 1. WeChat `LauncherUI` (`ChattingUIFragment`) & `ChattingUI`:
+ *    - Automatically filters out WeChat's main Home tabs (`微信`/`通讯录`/`发现`/`我`).
+ *    - Routes friend & group chats to `WeChatChatTransferTracker` (handles incoming/outgoing transfers,
+ *      custom-remark transfers, friend-returned transfer REFUNDs, and sent Red Packet confirmations).
+ *    - Routes 「微信支付」 / 「微信收款助手」 chats to `WeChatPayServiceCardTracker` (QR pay/receive,
+ *      auto-debits, merchant refunds, red-packet/transfer expiry refunds, withdrawals).
+ * 2. Pre-payment Draft Observation (`LuckyMoneyPrepareUI`, `RemittanceUI`, `WalletOfflineCoinPurseUI`,
+ *    password confirmation sheets):
+ *    - Read-only cache of exact red-packet/transfer amount and payment account (`零钱` vs `银行卡`),
+ *      NEVER emits transactions prematurely.
+ * 3. Accessibility-First Payment Result Capture + Surgical Kinda-Only Cropped OCR Fallback:
+ *    - ALWAYS runs deep Accessibility traversal first (`maxDepth = 48`, `maxNodes = 600`).
+ *    - ONLY on whitelisted WeChat Kinda payment-result Activities (`UIPageFragmentActivity`,
+ *      `WalletOrderInfoNewUI`, `WalletOrderInfoUI`, `RemittanceDetailUI`, `RemittanceBusiResultUI`)
+ *      when WeChat's custom Kinda canvas exposes zero/unparseable Accessibility text nodes, falls back
+ *      to cropped offline Chinese OCR (cropping out top 10.5% HyperOS Dynamic Island & status bar and bottom 7% nav bar).
+ *    - ZERO OCR ever runs on `LauncherUI`, chat rooms, or non-payment screens!
  */
 class AutoLedgerAccessibilityService : AccessibilityService() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val kindaOcrHelper = WeChatKindaOcrHelper()
     private var trailingScanRunnable: Runnable? = null
+    private var pendingOcrRunnable: Runnable? = null
     private var lastScanExecAtMillis: Long = 0L
     private var lastScreenHash: Int = 0
     private var lastHashAtMillis: Long = 0L
     private var lastChatScrollAtMillis: Long = 0L
+    private var lastOcrExecAtMillis: Long = 0L
+    @Volatile
+    private var lastWindowCapturedAtMillis: Long = 0L
+    private var lastTransferAcceptPendingAtMillis: Long = 0L
 
     @Volatile
     private var currentActivityPackage: String = ""
 
     @Volatile
     private var currentActivityClass: String = ""
+
+    @Volatile
+    private var lastActiveChatPeer: String = ""
+
+    @Volatile
+    private var lastActiveChatPeerAtMillis: Long = 0L
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -65,6 +82,7 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
         super.onDestroy()
         _isConnected.value = false
         clearPendingCallbacks()
+        kindaOcrHelper.close()
         CaptureGuardService.refreshNotification(applicationContext)
         CaptureGuardService.postServiceInterruptedAlert(applicationContext, "无障碍服务")
     }
@@ -79,10 +97,15 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
 
         // Track actual Activity class name whenever a new Activity window opens
         if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && isLikelyActivityClass(rawClass)) {
+            if (rawClass != currentActivityClass || pkg != currentActivityPackage) {
+                lastWindowCapturedAtMillis = 0L
+                lastTransferAcceptPendingAtMillis = 0L
+                cancelPendingOcr()
+            }
             currentActivityPackage = pkg
             currentActivityClass = rawClass
 
-            if (pkg == AccessibilityScreenParser.PACKAGE_WECHAT && isWeChatRemittanceDetailActivity(rawClass)) {
+            if (pkg == AccessibilityScreenParser.PACKAGE_WECHAT && isStrictRemittanceDetailActivity(rawClass)) {
                 AutoLedgerApp.instance.captureCoordinator.onWeChatRemittancePageVisited(clickedInside = false)
             }
         }
@@ -109,43 +132,91 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
             return
         }
 
-        // 2. Track scrolling inside WeChat chat rooms so scrolling old history NEVER triggers false positives
+        // 2. Track scrolling inside WeChat chat rooms (`LauncherUI` & `ChattingUI`) so scrolling old history NEVER triggers false positives
         if (event.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED) {
-            if (pkg == AccessibilityScreenParser.PACKAGE_WECHAT && isWeChatChatRoomActivity(effectiveClass)) {
+            if (pkg == AccessibilityScreenParser.PACKAGE_WECHAT && isWeChatLauncherOrChatActivity(effectiveClass)) {
                 lastChatScrollAtMillis = now
                 scheduleThrottledScan(pkg, effectiveClass, null)
             }
             return
         }
 
-        // 3. Track clicks inside WeChat RemittanceDetailUI (e.g. tapping "收款") so returning to chat captures immediately
+        // 3. Handle clicks on RemittanceDetailUI (tapping "收款"/"退还"), Kinda payment pages, and Draft Prepare screens
         if (event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED) {
-            if (pkg == AccessibilityScreenParser.PACKAGE_WECHAT && isWeChatRemittanceDetailActivity(effectiveClass)) {
-                AutoLedgerApp.instance.captureCoordinator.onWeChatRemittancePageVisited(clickedInside = true)
-            }
-            return
-        }
-
-        // 4. Ignore unrelated Activities (chat list, transfer amount input, Moments, settings, mini-programs)
-        if (isBlockedNonPaymentActivity(effectiveClass)) {
-            return
-        }
-
-        // 5. Window opened -> multi-stage scan to catch async Kinda / WebView layouts (e.g. UIPageFragmentActivity, 零钱明细)
-        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-            mainHandler.postDelayed({ scanVisibleWindows(pkg, effectiveClass, null) }, 240L)
             if (pkg == AccessibilityScreenParser.PACKAGE_WECHAT) {
-                if (isWeChatChatRoomActivity(effectiveClass)) {
-                    mainHandler.postDelayed({ scanVisibleWindows(pkg, effectiveClass, null) }, 750L)
-                } else if (isWeChatAsyncPayOrWalletActivity(effectiveClass)) {
-                    mainHandler.postDelayed({ scanVisibleWindows(pkg, effectiveClass, null) }, 800L)
-                    mainHandler.postDelayed({ scanVisibleWindows(pkg, effectiveClass, null) }, 1600L)
+                val isStrictRemittance = isStrictRemittanceDetailActivity(effectiveClass)
+                val isKinda = isKindaOcrWhitelistedActivity(effectiveClass)
+                if (isStrictRemittance || isKinda) {
+                    // Only arm Remittance fast-tap fallback (Rule D) on real RemittanceDetailUI or confirmed transfer-accept screens!
+                    if (isStrictRemittance || (now - lastTransferAcceptPendingAtMillis) <= 25_000L) {
+                        AutoLedgerApp.instance.captureCoordinator.onWeChatRemittancePageVisited(clickedInside = true)
+                    }
+                    // After tapping 收款 or completing password inside Kinda, status updates in-place without Activity change
+                    lastWindowCapturedAtMillis = 0L
+                    mainHandler.postDelayed({ scanVisibleWindows(pkg, effectiveClass, null) }, 400L)
+                    mainHandler.postDelayed({ scanVisibleWindows(pkg, effectiveClass, null) }, 1000L)
+                    if (isKinda) {
+                        mainHandler.postDelayed({ requestSurgicalKindaOcr(effectiveClass) }, 650L)
+                        mainHandler.postDelayed({ requestSurgicalKindaOcr(effectiveClass) }, 1900L)
+                    }
+                } else if (isWeChatDraftObserveActivity(effectiveClass)) {
+                    // Immediately capture final typed amount right when user taps "塞钱进红包" or "转账"
+                    scanVisibleWindows(pkg, effectiveClass, null)
                 }
             }
             return
         }
 
-        // 6. Leading + trailing throttle for live content updates
+        // 4. Text changes ONLY matter on pre-payment draft prepare pages (red packet / transfer amount typing)
+        if (event.eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) {
+            if (pkg == AccessibilityScreenParser.PACKAGE_WECHAT && isWeChatDraftObserveActivity(effectiveClass)) {
+                scheduleThrottledScan(pkg, effectiveClass, null)
+            }
+            return
+        }
+
+        // 5. Ignore unrelated non-payment Activities (Moments, Gallery, Video, VoIP, Contacts, Settings, Search, Mini-programs)
+        if (isBlockedNonPaymentActivity(effectiveClass)) {
+            return
+        }
+
+        // 6. Window opened -> multi-stage scan tailored per Activity type
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            if (pkg == AccessibilityScreenParser.PACKAGE_WECHAT) {
+                when {
+                    isWeChatLauncherOrChatActivity(effectiveClass) -> {
+                        // Fast initial scan (100ms) so chat baseline is ready before user can fast-tap a transfer bubble!
+                        mainHandler.postDelayed({ scanVisibleWindows(pkg, effectiveClass, null) }, 100L)
+                        mainHandler.postDelayed({ scanVisibleWindows(pkg, effectiveClass, null) }, 450L)
+                        mainHandler.postDelayed({ scanVisibleWindows(pkg, effectiveClass, null) }, 950L)
+                    }
+                    isWeChatDraftObserveActivity(effectiveClass) -> {
+                        mainHandler.postDelayed({ scanVisibleWindows(pkg, effectiveClass, null) }, 150L)
+                        mainHandler.postDelayed({ scanVisibleWindows(pkg, effectiveClass, null) }, 600L)
+                    }
+                    isKindaOcrWhitelistedActivity(effectiveClass) -> {
+                        mainHandler.postDelayed({ scanVisibleWindows(pkg, effectiveClass, null) }, 200L)
+                        mainHandler.postDelayed({ scanVisibleWindows(pkg, effectiveClass, null) }, 700L)
+                        mainHandler.postDelayed({ scanVisibleWindows(pkg, effectiveClass, null) }, 1400L)
+                        mainHandler.postDelayed({ requestSurgicalKindaOcr(effectiveClass) }, 550L)
+                        mainHandler.postDelayed({ requestSurgicalKindaOcr(effectiveClass) }, 1800L)
+                    }
+                    isWeChatAsyncPayOrWalletActivity(effectiveClass) -> {
+                        mainHandler.postDelayed({ scanVisibleWindows(pkg, effectiveClass, null) }, 220L)
+                        mainHandler.postDelayed({ scanVisibleWindows(pkg, effectiveClass, null) }, 800L)
+                        mainHandler.postDelayed({ scanVisibleWindows(pkg, effectiveClass, null) }, 1600L)
+                    }
+                    else -> {
+                        mainHandler.postDelayed({ scanVisibleWindows(pkg, effectiveClass, null) }, 240L)
+                    }
+                }
+            } else {
+                mainHandler.postDelayed({ scanVisibleWindows(pkg, effectiveClass, null) }, 240L)
+            }
+            return
+        }
+
+        // 7. Leading + trailing throttle for live content updates
         val sourceCopy = runCatching { event.source }.getOrNull()
         scheduleThrottledScan(pkg, effectiveClass, sourceCopy)
     }
@@ -156,7 +227,7 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
         sourceCopy: AccessibilityNodeInfo?
     ) {
         val now = System.currentTimeMillis()
-        if (now - lastScanExecAtMillis >= 350L) {
+        if (now - lastScanExecAtMillis >= 320L) {
             lastScanExecAtMillis = now
             scanVisibleWindows(pkg, effectiveClass, sourceCopy)
         } else {
@@ -167,7 +238,7 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
                 scanVisibleWindows(pkg, effectiveClass, null)
             }
             trailingScanRunnable = task
-            mainHandler.postDelayed(task, 320L)
+            mainHandler.postDelayed(task, 300L)
         }
     }
 
@@ -191,65 +262,110 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
         if (roots.isEmpty()) return
 
         val now = System.currentTimeMillis()
+        val activePeerIfFresh = if (now - lastActiveChatPeerAtMillis <= 120_000L) lastActiveChatPeer else ""
 
         try {
-            // Route A: WeChat Chat Room (`ChattingMainUI`)
-            // Automatically distinguishes 「微信支付 / 微信收款助手」 voucher cards from 1-on-1 friend transfer bubbles!
-            if (packageName == AccessibilityScreenParser.PACKAGE_WECHAT && isWeChatChatRoomActivity(activeClass)) {
+            // Route A: WeChat `LauncherUI` (which hosts `ChattingUIFragment`!) & `ChattingUI`
+            if (packageName == AccessibilityScreenParser.PACKAGE_WECHAT && isWeChatLauncherOrChatActivity(activeClass)) {
                 val dm = resources.displayMetrics
                 val screenW = dm.widthPixels.coerceAtLeast(720)
                 val screenH = dm.heightPixels.coerceAtLeast(1280)
                 val justScrolled = (now - lastChatScrollAtMillis) < 1_500L
 
-                val nodes = ArrayList<PositionedNode>(240)
+                val nodes = ArrayList<ScreenNodeInfo>(260)
                 for (root in roots) {
-                    if (nodes.size >= 420) break
-                    collectPositionedNodes(root, nodes, screenW, screenH, depth = 0, maxDepth = 40, maxNodes = 420)
+                    if (nodes.size >= 800) break
+                    collectPositionedNodes(root, nodes, screenW, screenH, depth = 0, maxDepth = 48, maxNodes = 800)
                 }
 
-                val peerName = extractChatPeerName(nodes, screenW, screenH)
+                val isExplicitChat = isExplicitWeChatChatActivity(activeClass)
+                val classified = WeChatScreenLayoutExtractor.classifyWeChatChatOrLauncher(
+                    nodes = nodes,
+                    screenWidth = screenW,
+                    screenHeight = screenH,
+                    isExplicitChatActivity = isExplicitChat
+                )
 
-                if (WeChatPayServiceCardTracker.isServiceChatTitle(peerName)) {
-                    val (serviceSnapshot, rawDebug) = extractWeChatPayServiceCards(
-                        serviceName = peerName,
-                        nodes = nodes,
-                        screenWidth = screenW,
-                        screenHeight = screenH,
-                        timestampMillis = now,
-                        justScrolled = justScrolled
-                    )
-                    val cardHash = (
-                        "SVC|" + serviceSnapshot.serviceName + "|" + serviceSnapshot.justScrolled + "|" +
-                            serviceSnapshot.cards.joinToString(";") { "${it.cardTitle}:${it.tokens.take(5).joinToString(",")}:${it.timeDividerAbove}" }
-                        ).hashCode()
-                    if (cardHash != lastScreenHash || (now - lastHashAtMillis) >= 3_500L) {
-                        lastScreenHash = cardHash
-                        lastHashAtMillis = now
-                        AutoLedgerApp.instance.captureCoordinator.onWeChatPayServiceCardsCaptured(serviceSnapshot, rawDebug)
+                when (classified.mode) {
+                    LauncherScreenMode.HOME_TABS -> {
+                        // Main WeChat home screen (微信/通讯录/发现/我) -> mark chat exit & clear stale peer context
+                        lastActiveChatPeer = ""
+                        lastActiveChatPeerAtMillis = 0L
+                        AutoLedgerApp.instance.captureCoordinator.onWeChatReturnedToHomeTabs()
+                        return
                     }
-                } else {
-                    val (snapshot, rawDebug) = extractWeChatChatTransferSnapshot(
-                        peerName = peerName,
-                        nodes = nodes,
-                        screenWidth = screenW,
-                        screenHeight = screenH,
-                        timestampMillis = now,
-                        justScrolled = justScrolled
-                    )
-                    val chatFingerprint = (
-                        "CHAT|" + snapshot.peerName + "|" + snapshot.justScrolled + "|" +
-                            snapshot.bubbles.joinToString(";") { "${it.side}:${it.status}:${it.amountCents}:${it.topPx / 40}" }
-                        ).hashCode()
-                    if (chatFingerprint != lastScreenHash || (now - lastHashAtMillis) >= 3_500L) {
-                        lastScreenHash = chatFingerprint
-                        lastHashAtMillis = now
-                        AutoLedgerApp.instance.captureCoordinator.onWeChatChatSnapshotCaptured(snapshot, rawDebug)
+                    LauncherScreenMode.PAY_SERVICE_CHAT -> {
+                        lastActiveChatPeer = ""
+                        lastActiveChatPeerAtMillis = 0L
+                        val (serviceSnapshot, rawDebug) = WeChatScreenLayoutExtractor.extractPayServiceSnapshot(
+                            serviceName = classified.peerName,
+                            nodes = classified.visibleNodes,
+                            screenWidth = screenW,
+                            screenHeight = screenH,
+                            timestampMillis = now,
+                            justScrolled = justScrolled
+                        )
+                        val cardHash = (
+                            "SVC|" + serviceSnapshot.serviceName + "|" + serviceSnapshot.justScrolled + "|" +
+                                serviceSnapshot.cards.joinToString(";") { "${it.cardTitle}:${it.tokens.take(5).joinToString(",")}:${it.timeDividerAbove}" }
+                            ).hashCode()
+                        if (cardHash != lastScreenHash || (now - lastHashAtMillis) >= 3_500L) {
+                            lastScreenHash = cardHash
+                            lastHashAtMillis = now
+                            AutoLedgerApp.instance.captureCoordinator.onWeChatPayServiceCardsCaptured(serviceSnapshot, rawDebug)
+                        }
+                        return
                     }
+                    LauncherScreenMode.FRIEND_OR_GROUP_CHAT -> {
+                        if (classified.peerName.isNotBlank()) {
+                            lastActiveChatPeer = classified.peerName
+                            lastActiveChatPeerAtMillis = now
+                        }
+                        val (snapshot, rawDebug) = WeChatScreenLayoutExtractor.extractChatRoomSnapshot(
+                            peerName = classified.peerName,
+                            nodes = classified.visibleNodes,
+                            screenWidth = screenW,
+                            screenHeight = screenH,
+                            timestampMillis = now,
+                            justScrolled = justScrolled
+                        )
+                        val chatFingerprint = (
+                            "CHAT|" + snapshot.peerName + "|" + snapshot.justScrolled + "|" +
+                                snapshot.bubbles.joinToString(";") { "${it.side}:${it.status}:${it.amountCents}:${it.topPx / 40}" } + "|" +
+                                snapshot.redPacketBubbles.joinToString(";") { "${it.side}:${it.status}:${it.topPx / 40}" }
+                            ).hashCode()
+                        if (chatFingerprint != lastScreenHash || (now - lastHashAtMillis) >= 3_500L) {
+                            lastScreenHash = chatFingerprint
+                            lastHashAtMillis = now
+                            AutoLedgerApp.instance.captureCoordinator.onWeChatChatSnapshotCaptured(snapshot, rawDebug)
+                        }
+                        return
+                    }
+                    LauncherScreenMode.OTHER_UNKNOWN -> {
+                        // Fall through to Route B ONLY for wallet balance / 零钱明细 overlays inside LauncherUI
+                    }
+                }
+            }
+
+            // Route Draft: Read-only pre-payment draft & payment method observation (LuckyMoneyPrepareUI / RemittanceUI / WalletOfflineCoinPurseUI)
+            if (packageName == AccessibilityScreenParser.PACKAGE_WECHAT && isWeChatDraftObserveActivity(activeClass)) {
+                val draftTexts = ArrayList<String>(80)
+                for (root in roots) {
+                    if (draftTexts.size >= 400) break
+                    collectNodeTexts(root, draftTexts, depth = 0, maxDepth = 48, maxNodes = 400)
+                }
+                if (draftTexts.isNotEmpty()) {
+                    AutoLedgerApp.instance.captureCoordinator.onWeChatDraftScreenObserved(
+                        activityClass = activeClass,
+                        screenTexts = draftTexts,
+                        activeChatPeer = activePeerIfFresh,
+                        timestampMillis = now
+                    )
                 }
                 return
             }
 
-            // Route B: Payment results, red packets, QR receipts, bill details, wallet balance & 「零钱明细」 pages
+            // Route B: Payment results, red packet details, QR receipts, bill details, wallet balance & 「零钱明细」 pages
             val collectedTexts = ArrayList<String>(160)
             for (root in roots) {
                 if (collectedTexts.size >= 600) break
@@ -257,19 +373,49 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
             }
 
             if (collectedTexts.size >= 2) {
+                val rawEvent = RawAccessibilityEvent(
+                    packageName = packageName,
+                    className = activeClass,
+                    screenTexts = collectedTexts,
+                    timestampMillis = now
+                )
+
+                // Check whether Accessibility ALREADY captured/synced this Kinda screen.
+                // IMPORTANT: Do NOT set lastWindowCapturedAtMillis on a pre-payment password sheet,
+                // because WeChat Kinda swaps password sheet -> "支付成功" inside the SAME UIPageFragmentActivity!
+                var isCurrentlyPrePaymentSheet = false
+                if (packageName == AccessibilityScreenParser.PACKAGE_WECHAT && isKindaOcrWhitelistedActivity(activeClass)) {
+                    if (AccessibilityScreenParser.isTransferAcceptPendingScreen(collectedTexts)) {
+                        lastTransferAcceptPendingAtMillis = now
+                        AutoLedgerApp.instance.captureCoordinator.onWeChatRemittancePageVisited(clickedInside = false)
+                    }
+                    isCurrentlyPrePaymentSheet = AccessibilityScreenParser.isPrePaymentBlockerScreen(collectedTexts)
+                    val capturedByA11y = !isCurrentlyPrePaymentSheet && (
+                        WeChatWalletDetailParser.parse(rawEvent) != null ||
+                            WeChatBalanceParser.parse(rawEvent).isNotEmpty() ||
+                            AccessibilityScreenParser.parse(rawEvent) != null
+                        )
+                    if (capturedByA11y) {
+                        lastWindowCapturedAtMillis = now
+                    }
+                }
+
                 val fingerprint = (packageName + "|" + activeClass + "|" + collectedTexts.joinToString("|")).hashCode()
-                val recentlySeenSameTree = (fingerprint == lastScreenHash && (now - lastHashAtMillis) < 5_000L)
+                val recentlySeenSameTree = (fingerprint == lastScreenHash && (now - lastHashAtMillis) < 4_500L)
                 if (!recentlySeenSameTree) {
                     lastScreenHash = fingerprint
                     lastHashAtMillis = now
-                    AutoLedgerApp.instance.captureCoordinator.onAccessibilityScreenCaptured(
-                        RawAccessibilityEvent(
-                            packageName = packageName,
-                            className = activeClass,
-                            screenTexts = collectedTexts,
-                            timestampMillis = now
-                        )
-                    )
+                    AutoLedgerApp.instance.captureCoordinator.onAccessibilityScreenCaptured(rawEvent, activePeerIfFresh)
+                }
+
+                // If Kinda whitelisted Activity exposed only partial/unparseable nodes (e.g. just "完成" or back button)
+                // and is NOT currently showing a pre-payment password sheet, trigger surgical cropped OCR fallback!
+                if (packageName == AccessibilityScreenParser.PACKAGE_WECHAT &&
+                    isKindaOcrWhitelistedActivity(activeClass) &&
+                    !isCurrentlyPrePaymentSheet &&
+                    (now - lastWindowCapturedAtMillis) > WINDOW_CAPTURED_COOLDOWN_MS
+                ) {
+                    requestSurgicalKindaOcr(activeClass)
                 }
             } else if (packageName == AccessibilityScreenParser.PACKAGE_WECHAT && isWeChatAsyncPayOrWalletActivity(activeClass)) {
                 val emptyHash = ("EMPTY|" + activeClass + "|" + collectedTexts.size).hashCode()
@@ -278,10 +424,75 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
                     lastHashAtMillis = now
                     AutoLedgerApp.instance.captureCoordinator.onEmptyPaymentAccessibilityNodes(activeClass, collectedTexts)
                 }
+                if (isKindaOcrWhitelistedActivity(activeClass)) {
+                    requestSurgicalKindaOcr(activeClass)
+                }
             }
         } finally {
             roots.forEach { recycleSafely(it) }
         }
+    }
+
+    private fun requestSurgicalKindaOcr(expectedActivityClass: String) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        if (currentActivityPackage != AccessibilityScreenParser.PACKAGE_WECHAT) return
+        if (currentActivityClass != expectedActivityClass) return
+        if (!isKindaOcrWhitelistedActivity(expectedActivityClass)) return
+
+        val app = AutoLedgerApp.instance
+        if (app.floatingOverlay.isShowing) return
+        val coordinator = app.captureCoordinator
+        if (!coordinator.isKindaFallbackOcrEnabledFast()) return
+
+        val now = System.currentTimeMillis()
+        // If Accessibility or OCR already captured this Kinda window, skip redundant screenshots!
+        if (now - lastWindowCapturedAtMillis <= WINDOW_CAPTURED_COOLDOWN_MS) return
+
+        val elapsedSinceLastOcr = now - lastOcrExecAtMillis
+        if (elapsedSinceLastOcr < OCR_MIN_INTERVAL_MS) {
+            // Do NOT silently drop! Schedule a single trailing OCR so in-place fingerprint/password -> "支付成功" transitions are never missed!
+            cancelPendingOcr()
+            val delayMs = (OCR_MIN_INTERVAL_MS - elapsedSinceLastOcr + 80L).coerceAtLeast(150L)
+            val task = Runnable {
+                pendingOcrRunnable = null
+                requestSurgicalKindaOcr(expectedActivityClass)
+            }
+            pendingOcrRunnable = task
+            mainHandler.postDelayed(task, delayMs)
+            return
+        }
+
+        lastOcrExecAtMillis = now
+        val activePeerIfFresh = if (now - lastActiveChatPeerAtMillis <= 120_000L) lastActiveChatPeer else ""
+
+        kindaOcrHelper.captureAndRecognizeCropped(
+            service = this,
+            shouldContinueAfterShutter = {
+                currentActivityPackage == AccessibilityScreenParser.PACKAGE_WECHAT &&
+                    currentActivityClass == expectedActivityClass &&
+                    !app.floatingOverlay.isShowing
+            },
+            onResult = { lines ->
+                // Once screenshot was taken on the whitelisted Kinda Activity, deliver recognized lines even if
+                // user already tapped "完成" during ML Kit inference (~300-400ms)!
+                if (lines.size >= 2) {
+                    coordinator.onKindaOcrTextsCaptured(
+                        activityClass = expectedActivityClass,
+                        ocrLines = lines,
+                        activeChatPeer = activePeerIfFresh,
+                        timestampMillis = System.currentTimeMillis(),
+                        onCaptured = {
+                            lastWindowCapturedAtMillis = System.currentTimeMillis()
+                        }
+                    )
+                }
+            }
+        )
+    }
+
+    private fun cancelPendingOcr() {
+        pendingOcrRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingOcrRunnable = null
     }
 
     private fun collectTargetRoots(
@@ -307,10 +518,13 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
                 cur = p
                 guard++
             }
-            if (cur != null && cur.packageName?.toString() == packageName && roots.none { it == cur }) {
-                roots.add(cur)
-            } else if (cur != null && cur !== eventSource) {
-                recycleSafely(cur)
+            val addedCur = cur != null && cur.packageName?.toString() == packageName && roots.none { it == cur }
+            if (addedCur) {
+                roots.add(cur!!)
+                if (cur !== eventSource) recycleSafely(eventSource)
+            } else {
+                if (cur != null && cur !== eventSource) recycleSafely(cur)
+                recycleSafely(eventSource)
             }
         }
 
@@ -329,245 +543,9 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
         return roots
     }
 
-    private data class PositionedNode(
-        val text: String,
-        val rect: Rect,
-        val isAvatar: Boolean,
-        val cardCenterX: Int?
-    )
-
-    private fun extractChatPeerName(
-        nodes: List<PositionedNode>,
-        screenWidth: Int,
-        screenHeight: Int
-    ): String {
-        val headerPeer = nodes
-            .filter {
-                !it.isAvatar &&
-                    it.rect.top in (screenHeight * 0.025).toInt()..(screenHeight * 0.13).toInt() &&
-                    it.rect.left > (screenWidth * 0.08).toInt() &&
-                    it.rect.right < (screenWidth * 0.86).toInt() &&
-                    it.text.length in 1..28 &&
-                    !it.text.matches(Regex("""^\d+$""")) &&
-                    it.text !in headerNoiseTokens
-            }
-            .minByOrNull { abs(it.rect.centerX() - screenWidth / 2) }
-            ?.text
-
-        val leftAvatarPeer = nodes
-            .firstOrNull { it.isAvatar && it.rect.centerX() < (screenWidth * 0.35).toInt() }
-            ?.text?.removeSuffix("头像")?.trim()
-
-        return headerPeer?.takeIf { it.isNotBlank() } ?: leftAvatarPeer.orEmpty()
-    }
-
-    private fun extractWeChatPayServiceCards(
-        serviceName: String,
-        nodes: List<PositionedNode>,
-        screenWidth: Int,
-        screenHeight: Int,
-        timestampMillis: Long,
-        justScrolled: Boolean
-    ): Pair<WeChatPayServiceSnapshot, String> {
-        val chatTopMin = (screenHeight * 0.10).toInt()
-        val chatBottomMax = (screenHeight * 0.90).toInt()
-
-        val sortedChatNodes = nodes
-            .filter { !it.isAvatar && it.rect.top >= chatTopMin && it.rect.bottom <= chatBottomMax }
-            .sortedWith(compareBy<PositionedNode> { it.rect.top }.thenBy { it.rect.left })
-
-        val cards = mutableListOf<WeChatPayServiceCard>()
-        var currentDivider: String? = null
-        var currentCardTitle: String? = null
-        var currentCardDivider: String? = null
-        var currentCardTokens = mutableListOf<String>()
-
-        fun flushCurrentCard() {
-            val title = currentCardTitle ?: return
-            if (currentCardTokens.size >= 2) {
-                cards.add(
-                    WeChatPayServiceCard(
-                        cardTitle = title,
-                        tokens = currentCardTokens.toList(),
-                        timeDividerAbove = currentCardDivider
-                    )
-                )
-            }
-            currentCardTitle = null
-            currentCardTokens = mutableListOf()
-        }
-
-        for (node in sortedChatNodes) {
-            val t = node.text.trim()
-            if (abs(node.rect.centerX() - screenWidth / 2) < (screenWidth * 0.28).toInt() &&
-                WeChatChatTransferTracker.isWeChatTimeDivider(t)
-            ) {
-                flushCurrentCard()
-                currentDivider = t
-                continue
-            }
-
-            if (WeChatPayServiceCardTracker.isCardHeaderToken(t)) {
-                flushCurrentCard()
-                currentCardTitle = t
-                currentCardDivider = currentDivider
-                currentCardTokens.add(t)
-                continue
-            }
-
-            if (currentCardTitle != null) {
-                currentCardTokens.add(t)
-            }
-        }
-        flushCurrentCard()
-
-        val snapshot = WeChatPayServiceSnapshot(
-            serviceName = serviceName,
-            cards = cards,
-            timestampMillis = timestampMillis,
-            justScrolled = justScrolled
-        )
-
-        val debugSummary = buildString {
-            append("svc=").append(serviceName)
-            if (justScrolled) append(" [SCROLLED]")
-            append(" | cards=").append(cards.size)
-            cards.lastOrNull()?.let { c ->
-                append(" | last=[").append(c.timeDividerAbove.orEmpty()).append(" ")
-                    .append(c.tokens.take(8).joinToString(" / ")).append("]")
-            }
-        }
-
-        return Pair(snapshot, debugSummary)
-    }
-
-    private fun extractWeChatChatTransferSnapshot(
-        peerName: String,
-        nodes: List<PositionedNode>,
-        screenWidth: Int,
-        screenHeight: Int,
-        timestampMillis: Long,
-        justScrolled: Boolean
-    ): Pair<ChatRoomTransferSnapshot, String> {
-        val chatTopMin = (screenHeight * 0.10).toInt()
-        val chatBottomMax = (screenHeight * 0.90).toInt()
-
-        val timeDividers = nodes
-            .filter {
-                !it.isAvatar &&
-                    it.rect.top >= chatTopMin &&
-                    it.rect.bottom <= chatBottomMax &&
-                    abs(it.rect.centerX() - screenWidth / 2) < (screenWidth * 0.28).toInt() &&
-                    WeChatChatTransferTracker.isWeChatTimeDivider(it.text)
-            }
-            .sortedBy { it.rect.top }
-
-        val avatars = nodes.filter {
-            it.isAvatar && it.rect.top >= chatTopMin && it.rect.bottom <= chatBottomMax
-        }
-
-        val chatNodes = nodes.filter {
-            !it.isAvatar && it.rect.top >= chatTopMin && it.rect.bottom <= chatBottomMax
-        }
-
-        val transferFooters = chatNodes.filter {
-            (it.text == "转账" || it.text == "微信转账") && it.rect.width() < (screenWidth * 0.55).toInt()
-        }.sortedBy { it.rect.top }
-
-        val bubbles = mutableListOf<ChatTransferBubble>()
-        val maxBubbleHeight = (screenHeight * 0.20).toInt()
-        val maxHorizontalShift = (screenWidth * 0.48).toInt()
-
-        for (footer in transferFooters) {
-            val amountPair = chatNodes
-                .filter { n ->
-                    n.rect.bottom <= footer.rect.bottom + 20 &&
-                        footer.rect.bottom - n.rect.top in 1..maxBubbleHeight &&
-                        abs(n.rect.left - footer.rect.left) <= maxHorizontalShift &&
-                        (n.text.contains("¥") || n.text.contains("￥"))
-                }
-                .mapNotNull { n ->
-                    AmountExtractor.extractStandaloneAmountCents(n.text)?.let { cents -> Pair(n, cents) }
-                }
-                .minByOrNull { abs(footer.rect.top - it.first.rect.bottom) }
-                ?: continue
-
-            val (amountNode, amountCents) = amountPair
-            val bubbleTop = minOf(amountNode.rect.top, footer.rect.top)
-            val bubbleBottom = maxOf(amountNode.rect.bottom, footer.rect.bottom)
-
-            val statusMatch = chatNodes
-                .filter { n ->
-                    n.rect.top >= bubbleTop - 36 &&
-                        n.rect.bottom <= bubbleBottom + 36 &&
-                        abs(n.rect.left - footer.rect.left) <= maxHorizontalShift
-                }
-                .mapNotNull { n ->
-                    WeChatChatTransferTracker.classifyStatus(n.text)?.let { st -> Pair(n, st) }
-                }
-                .minByOrNull { abs(it.first.rect.centerY() - ((amountNode.rect.centerY() + footer.rect.centerY()) / 2)) }
-                ?: continue
-
-            val status = statusMatch.second
-
-            val rowAvatar = avatars
-                .filter { av -> av.rect.top <= bubbleBottom + 50 && av.rect.bottom >= bubbleTop - 50 }
-                .minByOrNull { av -> abs(av.rect.centerY() - ((bubbleTop + bubbleBottom) / 2)) }
-
-            val side = when {
-                rowAvatar != null -> if (rowAvatar.rect.centerX() < screenWidth / 2) ChatBubbleSide.LEFT else ChatBubbleSide.RIGHT
-                footer.cardCenterX != null -> if (footer.cardCenterX < screenWidth / 2) ChatBubbleSide.LEFT else ChatBubbleSide.RIGHT
-                amountNode.cardCenterX != null -> if (amountNode.cardCenterX < screenWidth / 2) ChatBubbleSide.LEFT else ChatBubbleSide.RIGHT
-                else -> if (footer.rect.left < (screenWidth * 0.25).toInt()) ChatBubbleSide.LEFT else ChatBubbleSide.RIGHT
-            }
-
-            val nearestDivider = timeDividers.lastOrNull { it.rect.bottom <= bubbleTop + 16 }?.text
-
-            if (bubbles.none { abs(it.topPx - bubbleTop) < 50 && it.amountCents == amountCents && it.status == status }) {
-                bubbles.add(
-                    ChatTransferBubble(
-                        side = side,
-                        status = status,
-                        amountCents = amountCents,
-                        topPx = bubbleTop,
-                        bottomPx = bubbleBottom,
-                        timeDividerAbove = nearestDivider,
-                        avatarName = rowAvatar?.text?.removeSuffix("头像")
-                    )
-                )
-            }
-        }
-
-        val snapshot = ChatRoomTransferSnapshot(
-            peerName = peerName,
-            bubbles = bubbles.sortedBy { it.topPx },
-            timestampMillis = timestampMillis,
-            screenHeightPx = screenHeight,
-            justScrolled = justScrolled
-        )
-
-        val debugSummary = buildString {
-            append("peer=").append(peerName.ifBlank { "?" })
-            if (justScrolled) append(" [SCROLLED]")
-            append(" | ")
-            if (bubbles.isEmpty()) {
-                append("no-transfer-bubbles")
-            } else {
-                append(
-                    bubbles.joinToString(" ; ") { b ->
-                        val div = b.timeDividerAbove?.let { "@$it " }.orEmpty()
-                        "${div}${b.side.name} ${b.status.name} ¥${"%.2f".format(b.amountCents / 100.0)}"
-                    }
-                )
-            }
-        }
-
-        return Pair(snapshot, debugSummary)
-    }
-
     private fun collectPositionedNodes(
         node: AccessibilityNodeInfo?,
-        out: MutableList<PositionedNode>,
+        out: MutableList<ScreenNodeInfo>,
         screenWidth: Int,
         screenHeight: Int,
         depth: Int,
@@ -578,23 +556,39 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
 
         val text = node.text?.toString()?.trim().orEmpty()
         val desc = node.contentDescription?.toString()?.trim().orEmpty()
+        val cls = node.className?.toString().orEmpty()
         val label = when {
             text.isNotEmpty() -> text
-            desc.isNotEmpty() && desc.length <= 160 -> desc
+            desc.isNotEmpty() && desc.length <= 180 -> desc
             else -> ""
         }
 
-        if (label.isNotEmpty()) {
+        if (label.isNotEmpty() || cls.endsWith("EditText")) {
             val rect = Rect()
             node.getBoundsInScreen(rect)
             if (rect.width() > 0 && rect.height() > 0 && rect.bottom > 0 && rect.top < screenHeight) {
                 val isAvatar = desc.endsWith("头像") || text.endsWith("头像")
-                val cardCenterX = if (label == "转账" || label == "微信转账" || label.contains("¥") || label.contains("￥")) {
+                val cardCenterX = if (label == "转账" || label == "微信转账" || label == "微信红包" ||
+                    label == "专属红包" || label == "拜年红包" || label == "微信红包·专属红包" ||
+                    label.contains("¥") || label.contains("￥")
+                ) {
                     findEnclosingBubbleCardCenterX(node, screenWidth, screenHeight)
                 } else {
                     null
                 }
-                out.add(PositionedNode(label, rect, isAvatar, cardCenterX))
+                out.add(
+                    ScreenNodeInfo(
+                        text = label,
+                        left = rect.left,
+                        top = rect.top,
+                        right = rect.right,
+                        bottom = rect.bottom,
+                        isAvatar = isAvatar,
+                        cardCenterX = cardCenterX,
+                        isVisibleToUser = node.isVisibleToUser,
+                        className = cls
+                    )
+                )
             }
         }
 
@@ -635,29 +629,50 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
         return bestCenterX
     }
 
-    private fun isWeChatChatRoomActivity(className: String): Boolean {
+    private fun isWeChatLauncherOrChatActivity(className: String): Boolean {
+        val simple = className.substringAfterLast('.').lowercase()
+        return simple == "launcherui" || simple == "chattingmainui" || simple == "chattingui"
+    }
+
+    private fun isExplicitWeChatChatActivity(className: String): Boolean {
         val simple = className.substringAfterLast('.').lowercase()
         return simple == "chattingmainui" || simple == "chattingui"
     }
 
-    private fun isWeChatRemittanceDetailActivity(className: String): Boolean {
+    private fun isWeChatDraftObserveActivity(className: String): Boolean {
+        val simple = className.substringAfterLast('.').lowercase()
+        return (simple.startsWith("remittance") && !simple.contains("detail") && !simple.contains("result")) ||
+            (simple.contains("luckymoney") && simple.contains("prepare")) ||
+            simple.contains("offlinecoinpurse")
+    }
+
+    private fun isStrictRemittanceDetailActivity(className: String): Boolean {
         val simple = className.substringAfterLast('.').lowercase()
         return simple == "remittancedetailui" ||
             simple == "remittanceresultui" ||
+            simple == "remittanceresultnewui"
+    }
+
+    private fun isKindaOcrWhitelistedActivity(className: String): Boolean {
+        val simple = className.substringAfterLast('.').lowercase()
+        return simple == "uipagefragmentactivity" ||
+            simple == "walletorderinfonewui" ||
+            simple == "walletorderinfoui" ||
+            simple == "remittancedetailui" ||
             simple == "remittanceresultnewui" ||
-            simple == "uipagefragmentactivity"
+            simple == "remittanceresultui" ||
+            simple == "remittancebusiresultui" ||
+            simple == "remittancef2fresultui"
     }
 
     private fun isWeChatAsyncPayOrWalletActivity(className: String): Boolean {
         val simple = className.substringAfterLast('.').lowercase()
         val full = className.lowercase()
-        return simple == "uipagefragmentactivity" ||
-            simple == "walletorderinfonewui" ||
-            simple == "walletorderinfoui" ||
+        return isKindaOcrWhitelistedActivity(className) ||
             simple == "walletpayui" ||
             simple == "collectmainui" ||
             simple == "luckymoneydetailui" ||
-            simple == "remittancedetailui" ||
+            simple == "luckymoneybeforedetailui" ||
             full.contains("walletbalance") ||
             full.contains("walletindex") ||
             full.contains("mallindex") ||
@@ -668,11 +683,6 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
         val simple = className.substringAfterLast('.').lowercase()
         val full = className.lowercase()
         return simple.isEmpty() ||
-            simple == "launcherui" ||
-            simple == "remittanceui" ||
-            simple == "remittanceadapterui" ||
-            simple == "remittancebaseui" ||
-            simple == "remittanceosui" ||
             full.contains("snstimeline") ||
             full.contains("gallery") ||
             full.contains("album") ||
@@ -688,12 +698,25 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
         if (className.isBlank()) return false
         if (className.startsWith("android.widget.") || className.startsWith("android.view.")) return false
         if (className.startsWith("androidx.") || className.startsWith("android.app.")) return false
+        val lowerFull = className.lowercase()
+        if (lowerFull.contains(".dialog.") || lowerFull.contains(".widget.") || lowerFull.contains(".popup")) {
+            return false
+        }
         val simple = className.substringAfterLast('.')
         if (simple.length <= 3) return false
+        val lowerSimple = simple.lowercase()
+        if (lowerSimple.contains("dialog") || lowerSimple.contains("popup") ||
+            lowerSimple.contains("window") || lowerSimple.contains("menu") ||
+            lowerSimple.contains("toast") || lowerSimple.contains("sheet") ||
+            lowerSimple.contains("picker") || lowerSimple.endsWith("layout") ||
+            lowerSimple.endsWith("view") || lowerSimple.endsWith("button")
+        ) {
+            return false
+        }
         return className.contains(".") && (
             simple.endsWith("UI") ||
                 simple.endsWith("Activity") ||
-                className.contains(".ui.")
+                Regex(""".*UI\d+$""").matches(simple)
             )
     }
 
@@ -736,6 +759,7 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
     private fun clearPendingCallbacks() {
         mainHandler.removeCallbacksAndMessages(null)
         trailingScanRunnable = null
+        pendingOcrRunnable = null
     }
 
     @Suppress("DEPRECATION")
@@ -746,9 +770,8 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
     }
 
     companion object {
-        private val headerNoiseTokens = setOf(
-            "返回", "聊天信息", "更多", "语音", "表情", "微信", "通讯录", "发现", "我", "发送", "切换到按住说话"
-        )
+        private const val OCR_MIN_INTERVAL_MS = 1_100L
+        private const val WINDOW_CAPTURED_COOLDOWN_MS = 4_000L
 
         private val _isConnected = MutableStateFlow(false)
         val isConnected: StateFlow<Boolean> = _isConnected

@@ -1,6 +1,7 @@
 package com.moneyremember.engine
 
 import com.moneyremember.engine.dedup.TransactionDeduplicator
+import com.moneyremember.engine.model.CaptureSource
 import com.moneyremember.engine.model.CategoryRule
 import com.moneyremember.engine.model.DeduplicationDecision
 import com.moneyremember.engine.model.ExistingRecordSnapshot
@@ -32,9 +33,10 @@ class CaptureEngine {
 
     fun parseAccessibility(
         event: RawAccessibilityEvent,
-        customRules: List<CategoryRule> = emptyList()
+        customRules: List<CategoryRule> = emptyList(),
+        captureSource: CaptureSource = CaptureSource.ACCESSIBILITY
     ): ParsedTransaction? {
-        val parsed = AccessibilityScreenParser.parse(event) ?: return null
+        val parsed = AccessibilityScreenParser.parse(event, captureSource = captureSource) ?: return null
         return parsed.copy(category = AutoCategorizer.categorize(parsed, customRules))
     }
 

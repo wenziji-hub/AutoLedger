@@ -8,31 +8,40 @@ import com.moneyremember.autoledger.overlay.FloatingConfirmOverlay
 import com.moneyremember.engine.CaptureEngine
 import com.moneyremember.engine.importer.BillZipExtractor
 import com.moneyremember.engine.model.CaptureSource
+import com.moneyremember.engine.model.ParsedTransaction
+import com.moneyremember.engine.model.PaymentPlatform
 import com.moneyremember.engine.model.RawAccessibilityEvent
 import com.moneyremember.engine.model.RawNotificationEvent
 import com.moneyremember.engine.model.RawSmsEvent
+import com.moneyremember.engine.model.TransactionType
 import com.moneyremember.engine.parser.AccessibilityScreenParser
 import com.moneyremember.engine.parser.AlipayNotificationParser
 import com.moneyremember.engine.parser.ChatBubbleSide
+import com.moneyremember.engine.parser.ChatRedPacketBubble
 import com.moneyremember.engine.parser.ChatRoomTransferSnapshot
 import com.moneyremember.engine.parser.ChatTransferBubble
+import com.moneyremember.engine.parser.RedPacketBubbleStatus
 import com.moneyremember.engine.parser.TransferBubbleStatus
 import com.moneyremember.engine.parser.WeChatBalanceParser
 import com.moneyremember.engine.parser.WeChatChatTransferTracker
 import com.moneyremember.engine.parser.WeChatNotificationParser
 import com.moneyremember.engine.parser.WeChatPayServiceCardTracker
 import com.moneyremember.engine.parser.WeChatPayServiceSnapshot
+import com.moneyremember.engine.parser.WeChatPaymentDraftTracker
 import com.moneyremember.engine.parser.WeChatWalletDetailParser
 import com.moneyremember.engine.rules.AutoCategorizer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
 enum class SimulationScenario(val title: String, val subtitle: String) {
-    WECHAT_PAY_SCREEN("模拟微信扫码付款", "无障碍捕获：瑞幸咖啡 ¥18.50 (招商银行1234)"),
-    WECHAT_INCOME_NOTIF("模拟微信收款通知", "通知捕获：微信支付收款 ¥128.00"),
-    WECHAT_TRANSFER_INCOME("模拟好友转账点收款(纯无障碍)", "聊天窗状态机捕获：孙奇远 ¥66.00 (请收款→已收款，零OCR)"),
+    WECHAT_PAY_SCREEN("模拟微信扫码付款", "捕获：瑞幸咖啡 ¥18.50 (微信零钱)"),
+    WECHAT_INCOME_NOTIF("模拟微信收款通知", "通知捕获：微信支付收款 ¥128.00 (微信零钱)"),
+    WECHAT_TRANSFER_INCOME("模拟好友转账点收款", "聊天窗状态机捕获：孙奇远 ¥66.00 (请收款→已收款)"),
+    WECHAT_SEND_RED_PACKET("模拟微信发红包(零钱)", "发红包页草稿+聊天窗新红包气泡确认：孙奇远 -¥20.00"),
+    WECHAT_TRANSFER_REFUND("模拟好友退还我的转账", "聊天窗状态跃迁捕获：孙奇远 退还 +¥50.00 (回微信零钱)"),
     ALIPAY_HUABEI_SCREEN("模拟支付宝花呗付款", "无障碍捕获：滴滴出行 ¥24.60 (花呗)"),
     BANK_SMS_DEDUP("模拟招行短信同笔补全", "测试跨源去重：同一笔 ¥18.50 招行短信补全余额"),
     BANK_SALARY_SMS("模拟工资到账短信", "短信捕获：工商银行代发工资 +¥12,500.00")
@@ -48,6 +57,25 @@ class CaptureCoordinator(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val weChatChatTracker = WeChatChatTransferTracker()
     private val weChatPayServiceTracker = WeChatPayServiceCardTracker()
+    private val paymentDraftTracker = WeChatPaymentDraftTracker()
+
+    @Volatile
+    private var cachedAutoCaptureEnabled: Boolean = true
+
+    @Volatile
+    private var cachedKindaFallbackOcrEnabled: Boolean = true
+
+    init {
+        scope.launch {
+            settingsStore.settingsFlow.collectLatest { settings ->
+                cachedAutoCaptureEnabled = settings.autoCaptureEnabled
+                cachedKindaFallbackOcrEnabled = settings.kindaFallbackOcrEnabled
+            }
+        }
+    }
+
+    fun isKindaFallbackOcrEnabledFast(): Boolean =
+        cachedAutoCaptureEnabled && cachedKindaFallbackOcrEnabled
 
     fun onNotificationReceived(event: RawNotificationEvent) {
         scope.launch {
@@ -69,10 +97,29 @@ class CaptureCoordinator(
                     }
                 }
 
-                // 2. Arm real-time friend transfer tracker when WeChat sends "[转账] 已被接收" or "[转账] 请你确认收钱"
+                // 2. Arm real-time friend transfer tracker (`[转账] 已被接收` / `[转账] 请你确认收钱` / `[转账] 已退还`)
                 val armed = weChatChatTracker.armFromNotification(event.title, event.content, event.timestampMillis)
                 if (armed != null) {
                     val (peer, expectedType) = armed
+                    // If peer returned our transfer (`[转账] 已退还`) and we have an unambiguous pending outgoing transfer, record immediately!
+                    if (expectedType == TransactionType.REFUND) {
+                        val immediateRefund = weChatChatTracker.tryResolveImmediateRefundFromNotification(peer, event.timestampMillis)
+                        if (immediateRefund != null) {
+                            val customRules = repository.getCustomEngineRules()
+                            val categorized = immediateRefund.transaction.copy(
+                                category = AutoCategorizer.categorize(immediateRefund.transaction, customRules)
+                            )
+                            handleParsedTransaction(
+                                parsed = categorized,
+                                packageOrSender = event.packageName,
+                                rawText = "${event.title} | ${event.content}".replace("\n", " / "),
+                                overlayEnabled = settings.overlayConfirmEnabled,
+                                overlayTimeoutSeconds = settings.overlayTimeoutSeconds
+                            )
+                            return@launch
+                        }
+                    }
+
                     repository.logSkippedCapture(
                         source = CaptureSource.NOTIFICATION,
                         packageOrSender = event.packageName,
@@ -92,7 +139,9 @@ class CaptureCoordinator(
                     (event.packageName == WeChatNotificationParser.PACKAGE_WECHAT &&
                         WeChatNotificationParser.isPotentiallyPayRelated(event) &&
                         !event.content.contains("已被接收") &&
-                        !event.content.contains("请你确认收钱")) ||
+                        !event.content.contains("请你确认收钱") &&
+                        !event.content.contains("已退还") &&
+                        !event.content.contains("已被退还")) ||
                     event.packageName == AlipayNotificationParser.PACKAGE_ALIPAY
                 if (shouldAudit) {
                     repository.logSkippedCapture(
@@ -119,17 +168,50 @@ class CaptureCoordinator(
         weChatChatTracker.markRemittancePageVisited(System.currentTimeMillis(), clickedInside)
     }
 
+    fun onWeChatReturnedToHomeTabs() {
+        weChatChatTracker.onReturnedToHomeTabs()
+    }
+
+    fun onWeChatDraftScreenObserved(
+        activityClass: String,
+        screenTexts: List<String>,
+        activeChatPeer: String,
+        timestampMillis: Long = System.currentTimeMillis()
+    ) {
+        if (!cachedAutoCaptureEnabled || screenTexts.isEmpty()) return
+        val kind = paymentDraftTracker.observeScreen(
+            activityClass = activityClass,
+            rawTexts = screenTexts,
+            activeChatPeer = activeChatPeer,
+            timestampMillis = timestampMillis
+        )
+        if (kind != null) {
+            scope.launch {
+                val settings = settingsStore.current()
+                if (settings.debugVerboseCaptureLog) {
+                    val clsShort = activityClass.substringAfterLast('.').ifBlank { activityClass }
+                    repository.logSkippedCapture(
+                        source = CaptureSource.ACCESSIBILITY,
+                        packageOrSender = clsShort,
+                        rawText = screenTexts.take(12).joinToString(" | "),
+                        reason = "诊断模式 · 已缓存预支付草稿/方式(${kind.name})"
+                    )
+                }
+            }
+        }
+    }
+
     fun onWeChatChatSnapshotCaptured(snapshot: ChatRoomTransferSnapshot, rawDebugSummary: String) {
         scope.launch {
             val settings = settingsStore.current()
             if (!settings.autoCaptureEnabled) return@launch
 
-            val matches = weChatChatTracker.evaluate(snapshot)
+            val matches = weChatChatTracker.evaluate(snapshot, paymentDraftTracker)
             if (matches.isEmpty()) {
-                if (settings.debugVerboseCaptureLog && snapshot.bubbles.isNotEmpty()) {
+                if (settings.debugVerboseCaptureLog && (snapshot.bubbles.isNotEmpty() || snapshot.redPacketBubbles.isNotEmpty())) {
                     repository.logSkippedCapture(
                         source = CaptureSource.ACCESSIBILITY,
-                        packageOrSender = "ChattingMainUI",
+                        packageOrSender = "WeChatChatRoom",
                         rawText = rawDebugSummary,
                         reason = "诊断模式 · 聊天气泡基线已记录（无新状态变化）"
                     )
@@ -199,12 +281,21 @@ class CaptureCoordinator(
         }
     }
 
-    fun onAccessibilityScreenCaptured(event: RawAccessibilityEvent) {
+    fun onAccessibilityScreenCaptured(event: RawAccessibilityEvent, activeChatPeer: String = "") {
         scope.launch {
             val settings = settingsStore.current()
             if (!settings.autoCaptureEnabled) return@launch
 
-            // 1. Incremental sync on WeChat 「零钱明细」 / 「零钱通明细」 (backfills missed QR/red-packet/transfers + exact balance!)
+            if (event.packageName == AccessibilityScreenParser.PACKAGE_WECHAT) {
+                paymentDraftTracker.observeScreen(
+                    activityClass = event.className,
+                    rawTexts = event.screenTexts,
+                    activeChatPeer = activeChatPeer,
+                    timestampMillis = event.timestampMillis
+                )
+            }
+
+            // 1. Incremental sync on WeChat 「零钱明细」 / 「零钱通明细」
             val walletDetailBatch = WeChatWalletDetailParser.parse(event)
             if (walletDetailBatch != null) {
                 val synced = repository.syncWeChatWalletDetailBatch(walletDetailBatch)
@@ -221,10 +312,10 @@ class CaptureCoordinator(
                 return@launch
             }
 
-            // 3. Parse payment result / red packet / QR receipt / bill detail pages via pure Accessibility
+            // 3. Parse payment result / red packet detail / QR receipt / bill detail pages via pure Accessibility
             val customRules = repository.getCustomEngineRules()
-            val parsed = engine.parseAccessibility(event, customRules)
-            if (parsed == null) {
+            val rawParsed = engine.parseAccessibility(event, customRules, CaptureSource.ACCESSIBILITY)
+            if (rawParsed == null) {
                 if (settings.debugVerboseCaptureLog || AccessibilityScreenParser.isPotentiallyPayScreen(event)) {
                     val clsShort = event.className.substringAfterLast('.').ifBlank { event.packageName }
                     repository.logSkippedCapture(
@@ -237,10 +328,91 @@ class CaptureCoordinator(
                 return@launch
             }
 
+            val parsed = enrichWeChatPaymentResult(rawParsed, event.screenTexts, activeChatPeer, event.timestampMillis)
             handleParsedTransaction(
                 parsed = parsed,
                 packageOrSender = event.packageName,
                 rawText = event.screenTexts.take(12).joinToString(" | "),
+                overlayEnabled = settings.overlayConfirmEnabled,
+                overlayTimeoutSeconds = settings.overlayTimeoutSeconds
+            )
+        }
+    }
+
+    /**
+     * Surgical Kinda-only cropped OCR handler — ONLY invoked for whitelisted WeChat Kinda payment-result
+     * Activities (`UIPageFragmentActivity`, `WalletOrderInfoNewUI`, `RemittanceDetailUI`, `RemittanceBusiResultUI`)
+     * when Accessibility returned empty/incomplete text nodes.
+     */
+    fun onKindaOcrTextsCaptured(
+        activityClass: String,
+        ocrLines: List<String>,
+        activeChatPeer: String,
+        timestampMillis: Long,
+        onCaptured: () -> Unit = {}
+    ) {
+        scope.launch {
+            val settings = settingsStore.current()
+            if (!settings.autoCaptureEnabled || !settings.kindaFallbackOcrEnabled) return@launch
+            if (ocrLines.size < 2) return@launch
+
+            // 1. Observe pre-payment password/confirm sheets (extracts 零钱 vs 银行卡 without inserting a transaction!)
+            paymentDraftTracker.observeScreen(
+                activityClass = activityClass,
+                rawTexts = ocrLines,
+                activeChatPeer = activeChatPeer,
+                timestampMillis = timestampMillis
+            )
+
+            val ocrEvent = RawAccessibilityEvent(
+                packageName = AccessibilityScreenParser.PACKAGE_WECHAT,
+                className = activityClass,
+                screenTexts = ocrLines,
+                timestampMillis = timestampMillis
+            )
+
+            // 2. If Kinda UIPageFragmentActivity is actually showing 「零钱明细」, sync rows & balance!
+            val walletDetailBatch = WeChatWalletDetailParser.parse(ocrEvent)
+            if (walletDetailBatch != null) {
+                onCaptured()
+                val synced = repository.syncWeChatWalletDetailBatch(walletDetailBatch)
+                if (synced > 0) {
+                    CaptureGuardService.refreshNotification(context)
+                }
+                return@launch
+            }
+
+            // 3. If Kinda UIPageFragmentActivity is showing 「我的零钱」 / 「钱包」, calibrate balance only!
+            val balanceSyncs = WeChatBalanceParser.parse(ocrEvent)
+            if (balanceSyncs.isNotEmpty()) {
+                onCaptured()
+                repository.syncLiveWalletBalances(balanceSyncs)
+                return@launch
+            }
+
+            // 4. Parse strictly verified payment completion screen
+            val customRules = repository.getCustomEngineRules()
+            val rawParsed = engine.parseAccessibility(ocrEvent, customRules, CaptureSource.OCR)
+            if (rawParsed == null) {
+                if (settings.debugVerboseCaptureLog) {
+                    val clsShort = activityClass.substringAfterLast('.').ifBlank { activityClass }
+                    repository.logSkippedCapture(
+                        source = CaptureSource.OCR,
+                        packageOrSender = clsShort,
+                        rawText = ocrLines.take(20).joinToString(" | "),
+                        reason = "诊断模式 · Kinda加密页精准兜底未命中完成态($clsShort)"
+                    )
+                }
+                return@launch
+            }
+
+            onCaptured()
+            val parsed = enrichWeChatPaymentResult(rawParsed, ocrLines, activeChatPeer, timestampMillis)
+            val clsShort = activityClass.substringAfterLast('.').ifBlank { activityClass }
+            handleParsedTransaction(
+                parsed = parsed,
+                packageOrSender = clsShort,
+                rawText = ocrLines.take(12).joinToString(" | "),
                 overlayEnabled = settings.overlayConfirmEnabled,
                 overlayTimeoutSeconds = settings.overlayTimeoutSeconds
             )
@@ -265,13 +437,91 @@ class CaptureCoordinator(
         }
     }
 
+    private fun enrichWeChatPaymentResult(
+        parsed: ParsedTransaction,
+        screenTexts: List<String>,
+        activeChatPeer: String,
+        timestampMillis: Long
+    ): ParsedTransaction {
+        if (parsed.platform != PaymentPlatform.WECHAT) return parsed
+
+        var enriched = parsed
+        val normalizedJoined = screenTexts.joinToString(" ") { AccessibilityScreenParser.normalizeOcrTextNoise(it) }
+
+        val isPendingOutgoingTransfer = enriched.type == TransactionType.EXPENSE &&
+            (normalizedJoined.contains("确认收款") || normalizedJoined.contains("待对方收款") ||
+                normalizedJoined.contains("待朋友收款") || normalizedJoined.contains("转账成功") ||
+                normalizedJoined.contains("已发起转账")) &&
+            !normalizedJoined.contains("已收款") &&
+            !normalizedJoined.contains("已收钱") &&
+            !normalizedJoined.contains("已被接收")
+
+        val isAlreadyAcceptedOutgoingTransfer = enriched.type == TransactionType.EXPENSE &&
+            !isPendingOutgoingTransfer &&
+            (normalizedJoined.contains("转账时间") || normalizedJoined.contains("已收款") ||
+                normalizedJoined.contains("已收钱") || normalizedJoined.contains("已被接收"))
+
+        val isIncomingTransfer = enriched.type == TransactionType.INCOME &&
+            enriched.merchant in setOf("微信转账收款", "微信收款") &&
+            !normalizedJoined.contains("二维码收款") &&
+            !normalizedJoined.contains("收款助手") &&
+            !normalizedJoined.contains("扫一扫向我付钱") &&
+            !normalizedJoined.contains("红包")
+
+        val isPeerTransferRefund = enriched.type == TransactionType.REFUND &&
+            enriched.merchant == "微信转账退还"
+
+        // Enrich generic transfer merchant (outgoing, incoming, or peer refund) with active chat peer name if available
+        if ((((isPendingOutgoingTransfer || isAlreadyAcceptedOutgoingTransfer) &&
+                enriched.merchant in setOf("微信转账", "微信支付")) ||
+                isIncomingTransfer ||
+                isPeerTransferRefund) &&
+            activeChatPeer.isNotBlank()
+        ) {
+            enriched = enriched.copy(merchant = activeChatPeer.trim())
+        }
+
+        // If result screen omitted payment method (generic "微信支付"), enrich from pre-payment sheet / pay code screen!
+        if (enriched.accountHint == "微信支付") {
+            val isPeerTransfer = isPendingOutgoingTransfer || isAlreadyAcceptedOutgoingTransfer
+            val recentMethod = if (isPeerTransfer) {
+                paymentDraftTracker.resolveRecentPeerPaymentAccountHint(enriched.amountCents, timestampMillis)
+            } else {
+                paymentDraftTracker.resolveRecentAccountHint(enriched.amountCents, timestampMillis)
+            }
+            val recentTail = if (isPeerTransfer) {
+                paymentDraftTracker.resolveRecentPeerPaymentCardTail(enriched.amountCents, timestampMillis)
+            } else {
+                paymentDraftTracker.resolveRecentCardTail(enriched.amountCents, timestampMillis)
+            }
+            enriched = enriched.copy(
+                accountHint = recentMethod ?: "微信零钱",
+                cardTail = enriched.cardTail ?: recentTail
+            )
+        }
+
+        // Notify chat tracker whenever UIPageFragmentActivity records a PENDING outgoing transfer ("待XXX确认收款"),
+        // so returning to the chat room won't duplicate it and later friend return ("已退还") knows it was sent!
+        // For ALREADY-ACCEPTED RemittanceDetailUI ("孙奇远已收款"), pass isPending=false so we don't pollute pending queue!
+        if (isPendingOutgoingTransfer || isAlreadyAcceptedOutgoingTransfer) {
+            weChatChatTracker.markExternalOutgoingTransferRecorded(
+                peer = enriched.merchant,
+                amountCents = enriched.amountCents,
+                timestampMillis = enriched.occurredAtMillis,
+                isPending = isPendingOutgoingTransfer
+            )
+        }
+        return enriched
+    }
+
     fun runSimulation(scenario: SimulationScenario) {
         val now = System.currentTimeMillis()
         when (scenario) {
             SimulationScenario.WECHAT_PAY_SCREEN -> onAccessibilityScreenCaptured(
                 RawAccessibilityEvent(
                     packageName = AccessibilityScreenParser.PACKAGE_WECHAT,
-                    screenTexts = listOf("支付成功", "瑞幸咖啡", "￥", "18.50", "支付方式", "招商银行储蓄卡(1234)", "完成"),
+                    className = "com.tencent.kinda.framework.widget.base.UIPageFragmentActivity",
+                    screenTexts = listOf("支付成功", "瑞幸咖啡", "￥", "18.50", "支付方式", "零钱", "完成"),
                     timestampMillis = now
                 )
             )
@@ -284,7 +534,6 @@ class CaptureCoordinator(
                 )
             )
             SimulationScenario.WECHAT_TRANSFER_INCOME -> {
-                // Simulate pure-Accessibility ChattingMainUI state transition: LEFT PENDING -> LEFT ACCEPTED + RIGHT RECEIPT
                 val simPeer = "孙奇远"
                 onWeChatChatSnapshotCaptured(
                     snapshot = ChatRoomTransferSnapshot(
@@ -334,6 +583,101 @@ class CaptureCoordinator(
                     rawDebugSummary = "模拟跃迁: LEFT ACCEPTED ¥66.00 + RIGHT RECEIPT ¥66.00"
                 )
             }
+            SimulationScenario.WECHAT_SEND_RED_PACKET -> {
+                val simPeer = "孙奇远"
+                // 1. Baseline chat before sending red packet
+                onWeChatChatSnapshotCaptured(
+                    snapshot = ChatRoomTransferSnapshot(
+                        peerName = simPeer,
+                        bubbles = emptyList(),
+                        timestampMillis = now,
+                        screenHeightPx = 2400,
+                        redPacketBubbles = emptyList()
+                    ),
+                    rawDebugSummary = "模拟基线: 发红包前聊天窗"
+                )
+                // 2. User enters ¥20.00 on LuckyMoneyPrepareUI + confirms with 零钱
+                onWeChatDraftScreenObserved(
+                    activityClass = "com.tencent.mm.plugin.luckymoney.ui.LuckyMoneyNewPrepareUI",
+                    screenTexts = listOf("发红包", "金额", "20.00", "元", "恭喜发财，大吉大利", "￥", "20.00", "塞钱进红包"),
+                    activeChatPeer = simPeer,
+                    timestampMillis = now + 500L
+                )
+                onWeChatDraftScreenObserved(
+                    activityClass = "com.tencent.kinda.framework.widget.base.UIPageFragmentActivity",
+                    screenTexts = listOf("微信红包", "￥20.00", "付款方式", "零钱(剩余¥188.00)", "请输入支付密码"),
+                    activeChatPeer = simPeer,
+                    timestampMillis = now + 1_000L
+                )
+                // 3. Returns to chat with brand-new RIGHT red packet bubble
+                onWeChatChatSnapshotCaptured(
+                    snapshot = ChatRoomTransferSnapshot(
+                        peerName = simPeer,
+                        bubbles = emptyList(),
+                        timestampMillis = now + 2_500L,
+                        screenHeightPx = 2400,
+                        redPacketBubbles = listOf(
+                            ChatRedPacketBubble(
+                                side = ChatBubbleSide.RIGHT,
+                                status = RedPacketBubbleStatus.UNOPENED,
+                                topPx = 1600,
+                                bottomPx = 1860,
+                                blessing = "恭喜发财，大吉大利",
+                                timeDividerAbove = "下午6:35"
+                            )
+                        )
+                    ),
+                    rawDebugSummary = "模拟发红包确认: RIGHT RP(UNOPENED) ¥20.00"
+                )
+            }
+            SimulationScenario.WECHAT_TRANSFER_REFUND -> {
+                val simPeer = "孙奇远"
+                onWeChatChatSnapshotCaptured(
+                    snapshot = ChatRoomTransferSnapshot(
+                        peerName = simPeer,
+                        bubbles = listOf(
+                            ChatTransferBubble(
+                                side = ChatBubbleSide.RIGHT,
+                                status = TransferBubbleStatus.PENDING,
+                                amountCents = 5000L,
+                                topPx = 1200,
+                                bottomPx = 1480,
+                                timeDividerAbove = "下午6:40"
+                            )
+                        ),
+                        timestampMillis = now,
+                        screenHeightPx = 2400
+                    ),
+                    rawDebugSummary = "模拟基线: RIGHT PENDING ¥50.00"
+                )
+                onWeChatChatSnapshotCaptured(
+                    snapshot = ChatRoomTransferSnapshot(
+                        peerName = simPeer,
+                        bubbles = listOf(
+                            ChatTransferBubble(
+                                side = ChatBubbleSide.RIGHT,
+                                status = TransferBubbleStatus.REFUNDED,
+                                amountCents = 5000L,
+                                topPx = 900,
+                                bottomPx = 1180,
+                                timeDividerAbove = "下午6:40"
+                            ),
+                            ChatTransferBubble(
+                                side = ChatBubbleSide.LEFT,
+                                status = TransferBubbleStatus.REFUNDED,
+                                amountCents = 5000L,
+                                topPx = 1240,
+                                bottomPx = 1520,
+                                timeDividerAbove = "下午6:40",
+                                avatarName = simPeer
+                            )
+                        ),
+                        timestampMillis = now + 2_000L,
+                        screenHeightPx = 2400
+                    ),
+                    rawDebugSummary = "模拟退还跃迁: RIGHT REFUNDED + LEFT REFUNDED ¥50.00"
+                )
+            }
             SimulationScenario.ALIPAY_HUABEI_SCREEN -> onAccessibilityScreenCaptured(
                 RawAccessibilityEvent(
                     packageName = AccessibilityScreenParser.PACKAGE_ALIPAY,
@@ -359,7 +703,7 @@ class CaptureCoordinator(
     }
 
     private suspend fun handleParsedTransaction(
-        parsed: com.moneyremember.engine.model.ParsedTransaction,
+        parsed: ParsedTransaction,
         packageOrSender: String,
         rawText: String,
         overlayEnabled: Boolean,
