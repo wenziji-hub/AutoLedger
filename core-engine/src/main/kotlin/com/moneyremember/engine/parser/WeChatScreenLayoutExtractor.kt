@@ -322,12 +322,13 @@ object WeChatScreenLayoutExtractor {
             }
         }
 
-        // ---- 2. Extract Red Packet Bubbles (`微信红包` / `专属红包` / `拜年红包`, including combined contentDescription) ----
+        // ---- 2. Extract Red Packet Bubbles (`微信红包` / `专属红包` / `拜年红包` / `拼手气红包`, including combined contentDescription) ----
         val redPacketFooters = chatNodes.filter {
             val t = it.text.trim()
             val isExplicitLabel = t == "微信红包" || t == "专属红包" || t == "拜年红包" ||
+                t == "拼手气红包" || t == "普通红包" || t == "群红包" ||
                 t == "微信红包·专属红包" || t.startsWith("微信红包")
-            val isCombinedCardDesc = t.contains("微信红包") &&
+            val isCombinedCardDesc = (t.contains("微信红包") || t.contains("拼手气红包") || t.contains("专属红包")) &&
                 t.length <= 60 &&
                 !t.contains("[微信红包]") &&
                 !t.contains("领取了") &&

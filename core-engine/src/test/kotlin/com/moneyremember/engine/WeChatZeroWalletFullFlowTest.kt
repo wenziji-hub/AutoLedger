@@ -1636,4 +1636,90 @@ class WeChatZeroWalletFullFlowTest {
         assertEquals("孙奇远", rpEmitted[0].transaction.merchant)
         assertEquals("微信零钱", rpEmitted[0].transaction.accountHint)
     }
+
+    @Test
+    fun `sending red packet captures reliably despite RecyclerView auto-scroll, integer input, HyperOS fingerprint sheet, and prior red packet`() {
+        val draftTracker = WeChatPaymentDraftTracker()
+        val chatTracker = WeChatChatTransferTracker(zoneId = zone)
+
+        // 1. Baseline chat ALREADY has an old CLAIMED red packet at the bottom (y=1520)
+        chatTracker.evaluate(
+            ChatRoomTransferSnapshot(
+                peerName = "孙奇远",
+                bubbles = emptyList(),
+                timestampMillis = baseMillis,
+                screenHeightPx = 2400,
+                redPacketBubbles = listOf(
+                    ChatRedPacketBubble(
+                        side = ChatBubbleSide.RIGHT,
+                        status = RedPacketBubbleStatus.CLAIMED,
+                        topPx = 1520,
+                        bottomPx = 1780,
+                        blessing = "恭喜发财，大吉大利",
+                        timeDividerAbove = "下午6:10"
+                    )
+                )
+            ),
+            draftTracker
+        )
+
+        // 2. User types integer "10" with placeholder between label and value -> MUST extract ¥10.00!
+        draftTracker.observeScreen(
+            activityClass = "com.tencent.mm.plugin.luckymoney.ui.LuckyMoneyNewPrepareUI",
+            rawTexts = listOf("发红包", "金额", "填写金额", "10", "元", "塞钱进红包"),
+            activeChatPeer = "孙奇远",
+            timestampMillis = baseMillis + 1_000L
+        )
+        assertEquals(1000L, draftTracker.peekActiveRedPacketDraft(baseMillis + 1_100L)?.amountCents)
+
+        // 3. HyperOS BiometricPrompt overlays the fingerprint button, leaving only ["微信红包", "￥10.00", "支付方式", "零钱", "使用密码"]
+        draftTracker.observeScreen(
+            activityClass = "com.tencent.kinda.framework.widget.base.UIPageFragmentActivity",
+            rawTexts = listOf("微信红包", "￥10.00", "支付方式", "零钱", "使用密码"),
+            activeChatPeer = "孙奇远",
+            timestampMillis = baseMillis + 1_500L
+        )
+        assertEquals(true, draftTracker.peekActiveRedPacketDraft(baseMillis + 1_600L)?.passwordSheetSeen)
+
+        // 4. Returning to chat triggers WeChat RecyclerView programmatic auto-scroll (justScrolled = true!)
+        //    AND old red packet scrolled off top so curRightRpCount == prevRightRpCount == 1 at same topPx=1520!
+        val emittedOnAutoScroll = chatTracker.evaluate(
+            ChatRoomTransferSnapshot(
+                peerName = "孙奇远",
+                bubbles = emptyList(),
+                timestampMillis = baseMillis + 2_500L,
+                screenHeightPx = 2400,
+                justScrolled = true,
+                redPacketBubbles = listOf(
+                    ChatRedPacketBubble(
+                        side = ChatBubbleSide.RIGHT,
+                        status = RedPacketBubbleStatus.UNOPENED,
+                        topPx = 1520,
+                        bottomPx = 1780,
+                        blessing = "恭喜发财，大吉大利",
+                        timeDividerAbove = "下午6:15"
+                    )
+                )
+            ),
+            draftTracker
+        )
+        assertEquals(1, emittedOnAutoScroll.size, "Programmatic auto-scroll on new red packet bubble must NOT suppress Rule G!")
+        assertEquals(1000L, emittedOnAutoScroll[0].transaction.amountCents)
+        assertEquals(TransactionType.EXPENSE, emittedOnAutoScroll[0].transaction.type)
+        assertEquals("孙奇远", emittedOnAutoScroll[0].transaction.merchant)
+        assertEquals("微信零钱", emittedOnAutoScroll[0].transaction.accountHint)
+
+        // 5. Missed LuckyMoneyPrepareUI completely -> Kinda OCR on sheet with "O" noise ("YO.01") still builds draft!
+        draftTracker.reset()
+        draftTracker.observeScreen(
+            activityClass = "com.tencent.kinda.framework.widget.base.UIPageFragmentActivity",
+            rawTexts = listOf("使用密码", "微信红包", "YO.01", "付款方式", "零钱"),
+            activeChatPeer = "孙奇远",
+            timestampMillis = baseMillis + 10_000L
+        )
+        val ocrDraft = draftTracker.peekActiveRedPacketDraft(baseMillis + 10_100L)
+        assertNotNull(ocrDraft, "Kinda OCR sheet with '使用密码' + '微信红包' + 'YO.01' must build red-packet draft!")
+        assertEquals(1L, ocrDraft!!.amountCents)
+        assertEquals("微信零钱", ocrDraft.accountHint)
+    }
 }

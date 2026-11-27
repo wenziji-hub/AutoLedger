@@ -61,14 +61,21 @@ class WeChatPaymentDraftTracker {
         // 1. Payment Password / Fingerprint / Confirm Sheet (captures exact 零钱 vs 银行卡!)
         val isPasswordOrConfirmSheet = tokens.any { t ->
             t.contains("请输入支付密码") ||
+                t.contains("支付密码") ||
+                t.contains("使用密码") ||
                 t.contains("验证指纹") ||
-                t.contains("使用指纹支付") ||
+                t.contains("指纹验证") ||
+                t.contains("使用指纹") ||
+                t.contains("按压指纹") ||
                 t.contains("面容支付") ||
                 t == "确认支付" ||
                 t == "确认付款" ||
                 t == "立即支付" ||
                 t == "指纹支付"
-        }
+        } || (
+            (joined.contains("微信红包") || joined.contains("发红包")) &&
+                (joined.contains("付款方式") || joined.contains("支付方式") || joined.contains("零钱"))
+            )
         if (isPasswordOrConfirmSheet) {
             val method = extractPaymentMethod(tokens, joined)
             val sheetAmount = extractNonBalanceAmount(tokens)
@@ -91,7 +98,8 @@ class WeChatPaymentDraftTracker {
                         amountCents = updatedAmount,
                         accountHint = safeMethod ?: draft.accountHint,
                         armedAtMillis = timestampMillis,
-                        passwordSheetSeen = true
+                        passwordSheetSeen = true,
+                        submitClicked = true
                     )
                 }
             }
@@ -108,7 +116,7 @@ class WeChatPaymentDraftTracker {
                 }
             }
 
-            // Fallback: if password sheet explicitly says 微信红包 and we missed LuckyMoneyPrepareUI
+            // Fallback: if password/fingerprint sheet explicitly says 红包 and we missed LuckyMoneyPrepareUI
             if (activeRedPacketDraft == null && joined.contains("红包") && sheetAmount != null) {
                 activeRedPacketDraft = WeChatPaymentDraft(
                     kind = WeChatDraftKind.RED_PACKET,
@@ -117,14 +125,15 @@ class WeChatPaymentDraftTracker {
                     accountHint = method?.takeUnless { isCreditCardOrPayLater(it) },
                     armedAtMillis = timestampMillis,
                     passwordSheetSeen = true,
-                    chatRoomPeer = activeChatPeer.trim()
+                    chatRoomPeer = activeChatPeer.trim(),
+                    submitClicked = true
                 )
             }
             return WeChatDraftKind.MERCHANT_PAY
         }
 
-        // 2. Red Packet Prepare Page (`LuckyMoneyPrepareUI` / `LuckyMoneyNewPrepareUI` / `LuckyMoneyExclusivePrepareUI`)
-        val isRedPacketPrepare = clsSimple.contains("luckymoney") && clsSimple.contains("prepare") ||
+        // 2. Red Packet Prepare Page (`LuckyMoneyPrepareUI` / `LuckyMoneyNewPrepareUI` / `LuckyMoneyExclusivePrepareUI` / `LuckyMoneyNewSendUI`)
+        val isRedPacketPrepare = (clsSimple.contains("luckymoney") && (clsSimple.contains("prepare") || clsSimple.contains("send"))) ||
             tokens.any { it == "塞钱进红包" || it.contains("塞钱进红包") }
         if (isRedPacketPrepare) {
             val totalCents = extractRedPacketTotalCents(tokens)
@@ -335,7 +344,7 @@ class WeChatPaymentDraftTracker {
         internal fun normalizeAndSplitTokens(rawTexts: List<String>): List<String> {
             val split = rawTexts
                 .flatMap { it.replace('\u00A0', ' ').split('\n') }
-                .map { it.trim() }
+                .map { AccessibilityScreenParser.normalizeOcrTextNoise(it) }
                 .filter { it.isNotEmpty() }
             return AccessibilityScreenParser.mergeSplitCurrencyTokens(split)
         }
@@ -363,15 +372,11 @@ class WeChatPaymentDraftTracker {
                 }
             }
 
-            // 2. Explicit "总金额" label (拼手气红包)
-            extractFieldValue(tokens, listOf("总金额"))?.let { v ->
-                MoneyFormat.parseYuanToCents(v.removeSuffix("元"))?.let { if (it > 0L) return it }
-            }
+            // 2. Explicit "总金额" label (拼手气红包) — tolerates placeholders ("填写金额") & plain integer inputs ("10")
+            extractLabeledMoneyCents(tokens, listOf("总金额"))?.let { return it }
 
             // 3. Group 普通红包 fallback: "单个金额" × "红包个数"
-            val singleVal = extractFieldValue(tokens, listOf("单个金额"))?.let {
-                MoneyFormat.parseYuanToCents(it.removeSuffix("元"))
-            }
+            val singleVal = extractLabeledMoneyCents(tokens, listOf("单个金额"))
             if (singleVal != null && singleVal > 0L) {
                 val countVal = extractFieldValue(tokens, listOf("红包个数"))
                     ?.removeSuffix("个")
@@ -383,14 +388,42 @@ class WeChatPaymentDraftTracker {
                 return singleVal
             }
 
-            // 4. 1-on-1 red packet "金额" label
-            extractFieldValue(tokens, listOf("金额"))?.let { v ->
-                MoneyFormat.parseYuanToCents(v.removeSuffix("元"))?.let { if (it > 0L) return it }
-            }
+            // 4. 1-on-1 red packet "金额" label (handles ["金额", "0.01", "元"], ["金额", "元", "10"], ["金额", "填写金额", "5"])
+            extractLabeledMoneyCents(tokens, listOf("金额"))?.let { return it }
 
             // 5. Fallback: any standalone currency amount (excluding balance hints)
             return extractNonBalanceAmount(tokens.take(searchLimit).asReversed())
                 ?: extractNonBalanceAmount(tokens.asReversed())
+        }
+
+        private fun extractLabeledMoneyCents(tokens: List<String>, labels: List<String>): Long? {
+            val numericRegex = Regex("""^[¥￥]?\s*(\d{1,5}(?:\.\d{1,2})?)\s*元?$""")
+            for (label in labels) {
+                for (i in tokens.indices) {
+                    val t = tokens[i].trim()
+                    if (t.startsWith("$label:") || t.startsWith("$label：") || t.startsWith("$label ")) {
+                        val inline = t.removePrefix(label).trimStart(':', '：', ' ').trim()
+                        numericRegex.matchEntire(inline)?.let { m ->
+                            MoneyFormat.parseYuanToCents(m.groupValues[1])?.let { if (it > 0L) return it }
+                        }
+                    } else if (t == label || t == "$label:" || t == "$label：") {
+                        val end = minOf(tokens.size, i + 5)
+                        for (j in (i + 1) until end) {
+                            val cand = tokens[j].trim()
+                            if (cand.contains("剩余") || cand.contains("余额") || cand == "元" ||
+                                cand.contains("填写") || cand.contains("请输入")
+                            ) {
+                                continue
+                            }
+                            if (cand.contains("塞钱进红包") || cand.contains("恭喜发财") || cand == "红包个数") break
+                            numericRegex.matchEntire(cand)?.let { m ->
+                                MoneyFormat.parseYuanToCents(m.groupValues[1])?.let { if (it > 0L) return it }
+                            }
+                        }
+                    }
+                }
+            }
+            return null
         }
 
         internal fun extractTransferPrepareAmount(tokens: List<String>): Long? {

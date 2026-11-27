@@ -283,7 +283,9 @@ class WeChatChatTransferTracker(
         val didNotPullDownHistory = prevFirstTop == null || curFirstTop == null || curFirstTop <= prevFirstTop + 40
 
         // Rule E: Brand-new outgoing transfer sent (`RIGHT PENDING` appended at bottom of active chat OR matched from RemittanceUI draft)
-        if (!snapshot.justScrolled && sortedBubbles.isNotEmpty()) {
+        // Note: When WeChat appends a brand-new bubble after payment, ListView auto-scrolls down (TYPE_VIEW_SCROLLED),
+        // so allow draft-backed confirmation as long as we did NOT pull down historical messages (`didNotPullDownHistory`)!
+        if (sortedBubbles.isNotEmpty() && (!snapshot.justScrolled || (draftTracker?.peekActiveTransferDraft(now) != null && didNotPullDownHistory))) {
             val lastBubble = sortedBubbles.last()
             if (lastBubble.side == ChatBubbleSide.RIGHT &&
                 lastBubble.status == TransferBubbleStatus.PENDING &&
@@ -292,7 +294,7 @@ class WeChatChatTransferTracker(
             ) {
                 val prevRightPending = prev?.let { countPendingByKey(it.bubbles)[Pair(lastBubble.amountCents, TransactionType.EXPENSE)] ?: 0 } ?: 0
                 val curRightPending = countPendingByKey(sortedBubbles)[Pair(lastBubble.amountCents, TransactionType.EXPENSE)] ?: 0
-                val newRightPendingInActiveChat = canTrustLiveAppend && didNotPullDownHistory && curRightPending > prevRightPending
+                val newRightPendingInActiveChat = !snapshot.justScrolled && canTrustLiveAppend && didNotPullDownHistory && curRightPending > prevRightPending
                 val matchingDraft = draftTracker?.consumeTransferDraft(resolvedPeer, lastBubble.amountCents, now)
 
                 if (newRightPendingInActiveChat || matchingDraft != null) {
@@ -579,8 +581,13 @@ class WeChatChatTransferTracker(
             }
         }
 
-        // Rule G: Send Red Packet Confirmation (`LuckyMoneyPrepareUI` draft + brand-new RIGHT red packet bubble in chat!)
-        if (!snapshot.justScrolled && draftTracker != null && sortedRedPackets.isNotEmpty()) {
+        // Rule G: Send Red Packet Confirmation (`LuckyMoneyPrepareUI` / Kinda sheet draft + brand-new RIGHT red packet bubble in chat!)
+        // CRITICAL: When WeChat returns from Kinda payment sheet and appends the new red packet bubble,
+        // the chat RecyclerView programmatically auto-scrolls down (firing TYPE_VIEW_SCROLLED -> justScrolled=true)!
+        // We MUST NOT let programmatic auto-scroll block Rule G (or overwrite `prev` before Rule G runs).
+        // Instead, `rpNotPulledDown` (curRpFirstTop <= prevRpFirstTop + 40) geometrically distinguishes
+        // auto-scroll-DOWN on new bottom message from manual scroll-UP into old chat history!
+        if (draftTracker != null && sortedRedPackets.isNotEmpty()) {
             val activeRpDraft = draftTracker.peekActiveRedPacketDraft(now)
             if (activeRpDraft != null) {
                 val lastRp = sortedRedPackets.last()
@@ -606,10 +613,33 @@ class WeChatChatTransferTracker(
                         lastRp.status == RedPacketBubbleStatus.UNOPENED &&
                         lastRp.topPx > prevLastRp.topPx + 150 &&
                         (snapshot.screenHeightPx <= 0 || lastRp.bottomPx >= (snapshot.screenHeightPx * 0.45).toInt())
+                    val rpBottomSwitchedFromOldToUnopened = prevLastRp != null &&
+                        prevLastRp.status != RedPacketBubbleStatus.UNOPENED &&
+                        lastRp.status == RedPacketBubbleStatus.UNOPENED
+                    val rpBottomBlessingChanged = prevLastRp != null &&
+                        prevLastRp.blessing.isNotBlank() &&
+                        lastRp.blessing.isNotBlank() &&
+                        prevLastRp.blessing != lastRp.blessing &&
+                        lastRp.status == RedPacketBubbleStatus.UNOPENED
 
                     val confirmedByDraftAction = activeRpDraft.passwordSheetSeen || activeRpDraft.submitClicked
-                    val newRightRedPacketConfirmed = (canTrustLiveAppend && ((rpNotPulledDown && (curRightRpCount > prevRightRpCount || rpAppendedWhileFull)) || rpReplacedTopWithNewBottom)) ||
-                        (confirmedByDraftAction && lastRp.status == RedPacketBubbleStatus.UNOPENED && (prev == null || prev.justScrolled || reenteredFromHome || curRightRpCount > prevRightRpCount || rpAppendedWhileFull || rpReplacedTopWithNewBottom))
+                    val freshPasswordSheetBackedBottom = activeRpDraft.passwordSheetSeen &&
+                        lastRp.status == RedPacketBubbleStatus.UNOPENED &&
+                        (now - activeRpDraft.armedAtMillis) <= 30_000L &&
+                        rpNotPulledDown
+                    val liveGrowthConfirmed = rpReplacedTopWithNewBottom ||
+                        (rpNotPulledDown && (
+                            curRightRpCount > prevRightRpCount ||
+                                rpAppendedWhileFull ||
+                                rpBottomSwitchedFromOldToUnopened ||
+                                rpBottomBlessingChanged
+                            ))
+                    val newRightRedPacketConfirmed = (canTrustLiveAppend && liveGrowthConfirmed) ||
+                        (confirmedByDraftAction && (
+                            liveGrowthConfirmed ||
+                                freshPasswordSheetBackedBottom ||
+                                (rpNotPulledDown && lastRp.status == RedPacketBubbleStatus.UNOPENED && (prev == null || prev.justScrolled || reenteredFromHome || snapshot.justScrolled))
+                            ))
 
                     if (newRightRedPacketConfirmed) {
                         val consumed = draftTracker.consumeRedPacketDraft(resolvedPeer, now)

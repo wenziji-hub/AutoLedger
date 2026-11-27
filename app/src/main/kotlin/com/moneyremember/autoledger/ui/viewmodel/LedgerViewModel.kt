@@ -17,6 +17,8 @@ import com.moneyremember.autoledger.data.db.CategorySumRow
 import com.moneyremember.autoledger.data.db.RawCaptureLogEntity
 import com.moneyremember.autoledger.data.db.TransactionEntity
 import com.moneyremember.autoledger.data.prefs.AppSettings
+import com.moneyremember.autoledger.shizuku.ShizukuGuardManager
+import com.moneyremember.autoledger.shizuku.ShizukuGuardUiState
 import com.moneyremember.autoledger.update.UpdateUiState
 import com.moneyremember.engine.importer.BillZipPasswordRequiredException
 import com.moneyremember.engine.importer.BillZipWrongPasswordException
@@ -99,6 +101,7 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
     val emailSyncState: StateFlow<EmailSyncUiState> = _emailSyncState
 
     val updateState: StateFlow<UpdateUiState> = updateManager.state
+    val shizukuState: StateFlow<ShizukuGuardUiState> = ShizukuGuardManager.state
 
     val settings: StateFlow<AppSettings> = settingsStore.settingsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AppSettings())
@@ -164,7 +167,35 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     fun refreshHealthStatus() {
+        ShizukuGuardManager.refreshState(app)
         _healthRefreshTick.value += 1L
+    }
+
+    fun requestShizukuPermission() {
+        val ok = ShizukuGuardManager.requestShizukuPermission()
+        if (!ok) {
+            _statusBanner.value = "请先打开 Shizuku App 并通过无线调试启动服务"
+        }
+    }
+
+    fun activateShizukuSuperGuard(enableDaemon: Boolean = true) {
+        viewModelScope.launch {
+            val res = ShizukuGuardManager.applySuperKeepAliveAndStartDaemon(app, enableDaemon = enableDaemon)
+            _healthRefreshTick.value += 1L
+            res.onSuccess { msg ->
+                _statusBanner.value = msg.substringBefore(" (OK|")
+            }.onFailure { err ->
+                _statusBanner.value = err.message ?: "Shizuku 保活执行失败"
+            }
+        }
+    }
+
+    fun stopShizukuDaemon() {
+        viewModelScope.launch {
+            ShizukuGuardManager.stopDaemonWatchdog(app)
+            _healthRefreshTick.value += 1L
+            _statusBanner.value = "已停止 Shizuku 独立看门狗守护"
+        }
     }
 
     fun reviveNotificationListenerNow() {

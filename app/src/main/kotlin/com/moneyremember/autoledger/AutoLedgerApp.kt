@@ -13,6 +13,7 @@ import com.moneyremember.autoledger.data.db.AppDatabase
 import com.moneyremember.autoledger.data.prefs.AppSettingsStore
 import com.moneyremember.autoledger.data.repository.LedgerRepository
 import com.moneyremember.autoledger.overlay.FloatingConfirmOverlay
+import com.moneyremember.autoledger.shizuku.ShizukuGuardManager
 import com.moneyremember.autoledger.update.GitHubUpdateManager
 import com.moneyremember.engine.CaptureEngine
 import kotlinx.coroutines.CoroutineScope
@@ -57,8 +58,9 @@ class AutoLedgerApp : Application() {
         )
         updateManager = GitHubUpdateManager(this)
 
-        // Immediately restore component state, schedule watchdog, and revive notification listener on process boot/restart
+        // Immediately restore component state, initialize Shizuku bridge, schedule watchdog, and revive listener
         PaymentNotificationListenerService.ensureComponentEnabled(this)
+        ShizukuGuardManager.init(this)
         GuardWatchdogJobService.schedule(this)
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             runCatching {

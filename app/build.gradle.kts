@@ -14,8 +14,8 @@ val keystoreProps = Properties().apply {
     }
 }
 
-val appVersionCode = (providers.gradleProperty("versionCode").orNull?.toIntOrNull()) ?: 17
-val appVersionName = providers.gradleProperty("versionName").orNull ?: "1.4.3"
+val appVersionCode = (providers.gradleProperty("versionCode").orNull?.toIntOrNull()) ?: 18
+val appVersionName = providers.gradleProperty("versionName").orNull ?: "1.4.4"
 
 android {
     namespace = "com.moneyremember.autoledger"
@@ -81,6 +81,7 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
+        aidl = true
     }
 
     androidResources {
@@ -124,6 +125,8 @@ dependencies {
 
     implementation(libs.androidx.datastore.preferences)
     implementation(libs.mlkit.text.chinese)
+    implementation(libs.shizuku.api)
+    implementation(libs.shizuku.provider)
 
     debugImplementation(libs.androidx.compose.ui.tooling)
 }

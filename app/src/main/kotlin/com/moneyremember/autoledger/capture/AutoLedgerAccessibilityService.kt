@@ -71,6 +71,9 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
     @Volatile
     private var lastNotifHealthCheckAtMillis: Long = 0L
 
+    @Volatile
+    private var lastRedPacketPrepareAtMillis: Long = 0L
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         _isConnected.value = true
@@ -120,6 +123,7 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
 
         // Track actual Activity class name whenever a new Activity window opens
         if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && isLikelyActivityClass(rawClass)) {
+            val prevClass = currentActivityClass
             if (rawClass != currentActivityClass || pkg != currentActivityPackage) {
                 lastWindowCapturedAtMillis = 0L
                 lastTransferAcceptPendingAtMillis = 0L
@@ -128,8 +132,17 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
             currentActivityPackage = pkg
             currentActivityClass = rawClass
 
-            if (pkg == AccessibilityScreenParser.PACKAGE_WECHAT && isStrictRemittanceDetailActivity(rawClass)) {
-                AutoLedgerApp.instance.captureCoordinator.onWeChatRemittancePageVisited(clickedInside = false)
+            if (pkg == AccessibilityScreenParser.PACKAGE_WECHAT) {
+                if (isRedPacketPrepareActivity(rawClass)) {
+                    lastRedPacketPrepareAtMillis = now
+                } else if (isRedPacketPrepareActivity(prevClass) && isKindaOcrWhitelistedActivity(rawClass)) {
+                    // Opening Kinda payment sheet directly from LuckyMoneyPrepareUI proves 100% the user clicked 塞钱进红包!
+                    lastRedPacketPrepareAtMillis = now
+                    AutoLedgerApp.instance.captureCoordinator.onWeChatRedPacketSubmitClicked()
+                }
+                if (isStrictRemittanceDetailActivity(rawClass)) {
+                    AutoLedgerApp.instance.captureCoordinator.onWeChatRemittancePageVisited(clickedInside = false)
+                }
             }
         }
 
@@ -188,18 +201,25 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
                         mainHandler.postDelayed({ requestSurgicalKindaOcr(effectiveClass) }, 1900L)
                     }
                 } else if (isWeChatDraftObserveActivity(effectiveClass)) {
-                    // Immediately capture final typed amount right when user taps "塞钱进红包" or "转账"
-                    val isRedPacketPrepare = effectiveClass.substringAfterLast('.').lowercase().let {
-                        it.contains("luckymoney") && it.contains("prepare")
-                    }
+                    // Immediately capture final typed amount on LuckyMoneyPrepareUI / RemittanceUI
+                    val isRedPacketPrepare = isRedPacketPrepareActivity(effectiveClass)
                     if (isRedPacketPrepare) {
-                        AutoLedgerApp.instance.captureCoordinator.onWeChatRedPacketSubmitClicked()
+                        lastRedPacketPrepareAtMillis = now
                     }
+                    // Scan BEFORE checking/marking submit so activeRedPacketDraft is populated first!
                     scanVisibleWindows(pkg, effectiveClass, null)
-                    // If WeChat custom keypad hid the typed red-packet amount from Accessibility,
-                    // run a single read-only cropped OCR to cache the draft total (NEVER emits until chat bubble confirms!)
-                    if (isRedPacketPrepare && !AutoLedgerApp.instance.captureCoordinator.hasFreshRedPacketDraftFast()) {
-                        mainHandler.postDelayed({ requestRedPacketDraftOcrIfMissing(effectiveClass) }, 160L)
+                    val clickedLabel = buildString {
+                        event.text?.forEach { append(it) }
+                        event.contentDescription?.let { append(it) }
+                    }
+                    val isExplicitRedPacketSubmitClick = clickedLabel.contains("塞钱进红包") ||
+                        clickedLabel.contains("发红包") ||
+                        clickedLabel == "确定"
+                    if (isRedPacketPrepare && isExplicitRedPacketSubmitClick) {
+                        AutoLedgerApp.instance.captureCoordinator.onWeChatRedPacketSubmitClicked()
+                        if (!AutoLedgerApp.instance.captureCoordinator.hasFreshRedPacketDraftFast()) {
+                            requestRedPacketDraftOcrIfMissing(effectiveClass)
+                        }
                     }
                 }
             }
@@ -224,10 +244,11 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
             if (pkg == AccessibilityScreenParser.PACKAGE_WECHAT) {
                 when {
                     isWeChatLauncherOrChatActivity(effectiveClass) -> {
-                        // Fast initial scan (100ms) so chat baseline is ready before user can fast-tap a transfer bubble!
+                        // Multi-stage scan including 1650ms (after WeChat's new-bubble animation & auto-scroll settle!)
                         mainHandler.postDelayed({ scanVisibleWindows(pkg, effectiveClass, null) }, 100L)
                         mainHandler.postDelayed({ scanVisibleWindows(pkg, effectiveClass, null) }, 450L)
                         mainHandler.postDelayed({ scanVisibleWindows(pkg, effectiveClass, null) }, 950L)
+                        mainHandler.postDelayed({ scanVisibleWindows(pkg, effectiveClass, null) }, 1650L)
                     }
                     isWeChatDraftObserveActivity(effectiveClass) -> {
                         mainHandler.postDelayed({ scanVisibleWindows(pkg, effectiveClass, null) }, 150L)
@@ -452,10 +473,14 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
                 }
 
                 // If Kinda whitelisted Activity exposed only partial/unparseable nodes (e.g. just "完成" or back button)
-                // and is NOT currently showing a pre-payment password sheet, trigger surgical cropped OCR fallback!
+                // and is NOT currently showing a pre-payment password sheet — OR if we JUST came from LuckyMoneyPrepareUI
+                // and still need read-only draft amount/method off the Kinda confirmation sheet — trigger surgical cropped OCR!
+                val needsRedPacketSheetOcr = isCurrentlyPrePaymentSheet &&
+                    (now - lastRedPacketPrepareAtMillis) <= 20_000L &&
+                    !AutoLedgerApp.instance.captureCoordinator.hasFreshRedPacketDraftFast()
                 if (packageName == AccessibilityScreenParser.PACKAGE_WECHAT &&
                     isKindaOcrWhitelistedActivity(activeClass) &&
-                    !isCurrentlyPrePaymentSheet &&
+                    (!isCurrentlyPrePaymentSheet || needsRedPacketSheetOcr) &&
                     (now - lastWindowCapturedAtMillis) > WINDOW_CAPTURED_COOLDOWN_MS
                 ) {
                     requestSurgicalKindaOcr(activeClass)
@@ -660,7 +685,8 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
             if (rect.width() > 0 && rect.height() > 0 && rect.bottom > 0 && rect.top < screenHeight) {
                 val isAvatar = desc.endsWith("头像") || text.endsWith("头像")
                 val cardCenterX = if (label == "转账" || label == "微信转账" || label == "微信红包" ||
-                    label == "专属红包" || label == "拜年红包" || label == "微信红包·专属红包" ||
+                    label == "专属红包" || label == "拜年红包" || label == "拼手气红包" || label == "普通红包" ||
+                    label == "群红包" || label == "微信红包·专属红包" ||
                     label.contains("¥") || label.contains("￥")
                 ) {
                     findEnclosingBubbleCardCenterX(node, screenWidth, screenHeight)
@@ -730,10 +756,15 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
         return simple == "chattingmainui" || simple == "chattingui"
     }
 
+    private fun isRedPacketPrepareActivity(className: String): Boolean {
+        val simple = className.substringAfterLast('.').lowercase()
+        return simple.contains("luckymoney") && (simple.contains("prepare") || simple.contains("send"))
+    }
+
     private fun isWeChatDraftObserveActivity(className: String): Boolean {
         val simple = className.substringAfterLast('.').lowercase()
         return (simple.startsWith("remittance") && !simple.contains("detail") && !simple.contains("result")) ||
-            (simple.contains("luckymoney") && simple.contains("prepare")) ||
+            isRedPacketPrepareActivity(className) ||
             simple.contains("offlinecoinpurse")
     }
 

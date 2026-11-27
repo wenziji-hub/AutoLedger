@@ -43,6 +43,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.moneyremember.autoledger.capture.CaptureGuardService
 import com.moneyremember.autoledger.capture.PaymentNotificationListenerService
+import com.moneyremember.autoledger.shizuku.ShizukuGuardManager
 import com.moneyremember.autoledger.ui.components.DockDestination
 import com.moneyremember.autoledger.ui.components.FloatingPillDock
 import com.moneyremember.autoledger.ui.components.TransactionEditorSheet
@@ -81,6 +82,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        ShizukuGuardManager.refreshState(this)
         viewModel.refreshHealthStatus()
         PaymentNotificationListenerService.ensureBoundOrRevive(this, forceToggle = false)
         lifecycleScope.launch {

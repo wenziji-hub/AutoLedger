@@ -19,3 +19,8 @@
 -dontwarn com.google.mlkit.**
 -dontwarn com.google.android.gms.**
 -dontwarn com.google.android.libraries.vision.**
+
+# Keep Shizuku API, Provider, AIDL interface, and remote UserService constructors
+-keep class rikka.shizuku.** { *; }
+-keep class com.moneyremember.autoledger.shizuku.** { *; }
+-dontwarn rikka.shizuku.**

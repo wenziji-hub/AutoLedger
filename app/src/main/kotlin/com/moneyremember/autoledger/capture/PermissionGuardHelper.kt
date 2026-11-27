@@ -204,6 +204,28 @@ object PermissionGuardHelper {
     }
 
     /**
+     * Opens Xiaomi / HyperOS SecurityCenter ("手机管家") so the user can configure
+     * 「设置 → 加速优化 → 锁定任务」 and 「锁屏后清理内存 → 从不」.
+     */
+    fun openXiaomiSecurityCenterSettings(context: Context) {
+        val candidates = listOf(
+            ComponentName("com.miui.securitycenter", "com.miui.optimizecenter.MainActivity"),
+            ComponentName("com.miui.securitycenter", "com.miui.securityscan.MainActivity")
+        )
+        for (cn in candidates) {
+            val intent = Intent().apply {
+                component = cn
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (runCatching { context.startActivity(intent) }.isSuccess) return
+        }
+        val launch = context.packageManager.getLaunchIntentForPackage("com.miui.securitycenter")
+            ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (launch != null && runCatching { context.startActivity(launch) }.isSuccess) return
+        openAppDetailsSettings(context)
+    }
+
+    /**
      * If the user explicitly granted `android.permission.WRITE_SECURE_SETTINGS` via ADB
      * (`adb shell pm grant com.moneyremember.autoledger android.permission.WRITE_SECURE_SETTINGS`),
      * automatically restores our AccessibilityService if the ROM turned it off on cleanup.
