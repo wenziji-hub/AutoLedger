@@ -269,4 +269,95 @@ class TransactionDeduplicatorTest {
         )
         assertTrue(rescanRow1 is DeduplicationDecision.IgnoreDuplicate, "Identical wallet detail row re-scan must be ignored!")
     }
+
+    @Test
+    fun `simultaneous wechat or alipay notification and bank app push notification merge into one record`() {
+        // Case 1: WeChat Notification fires first, then Bank App Push Notification (both CaptureSource.NOTIFICATION!)
+        val wechatNotif = ExistingRecordSnapshot(
+            id = 701L,
+            amountCents = 1328L,
+            type = TransactionType.EXPENSE,
+            platform = PaymentPlatform.WECHAT,
+            merchant = "瑞幸咖啡",
+            accountHint = "微信零钱",
+            occurredAtMillis = baseTime,
+            sources = setOf(CaptureSource.NOTIFICATION)
+        )
+        val ccbPushNotif = ParsedTransaction(
+            amountCents = 1328L,
+            type = TransactionType.EXPENSE,
+            platform = PaymentPlatform.BANK_CARD,
+            captureSource = CaptureSource.NOTIFICATION,
+            merchant = "建设银行消费",
+            accountHint = "建设银行储蓄卡(3086)",
+            cardTail = "3086",
+            balanceAfterCents = 250000L,
+            occurredAtMillis = baseTime + 2_000L
+        )
+
+        val merge1 = engine.evaluateDeduplication(ccbPushNotif, listOf(wechatNotif))
+        assertTrue(merge1 is DeduplicationDecision.MergeWithExisting, "WeChat NOTIFICATION + Bank App NOTIFICATION must merge instead of inserting twice!")
+        val m1 = merge1 as DeduplicationDecision.MergeWithExisting
+        assertEquals("瑞幸咖啡", m1.mergedMerchant)
+        assertEquals("建设银行储蓄卡(3086)", m1.mergedAccountHint)
+        assertEquals("3086", m1.mergedCardTail)
+        assertEquals(250000L, m1.mergedBalanceAfterCents)
+
+        // Case 2: Bank App Push Notification arrives FIRST, then Alipay Notification arrives 3s later!
+        val ccbExisting = ExistingRecordSnapshot(
+            id = 702L,
+            amountCents = 2850L,
+            type = TransactionType.EXPENSE,
+            platform = PaymentPlatform.BANK_CARD,
+            merchant = "动账提醒",
+            accountHint = "建设银行(3086)",
+            cardTail = "3086",
+            balanceAfterCents = 247150L,
+            occurredAtMillis = baseTime,
+            sources = setOf(CaptureSource.NOTIFICATION)
+        )
+        val alipayNotif = ParsedTransaction(
+            amountCents = 2850L,
+            type = TransactionType.EXPENSE,
+            platform = PaymentPlatform.ALIPAY,
+            captureSource = CaptureSource.NOTIFICATION,
+            merchant = "美团外卖",
+            accountHint = "支付宝",
+            occurredAtMillis = baseTime + 3_000L
+        )
+        val merge2 = engine.evaluateDeduplication(alipayNotif, listOf(ccbExisting))
+        assertTrue(merge2 is DeduplicationDecision.MergeWithExisting, "Bank App NOTIFICATION + Alipay NOTIFICATION must merge!")
+        val m2 = merge2 as DeduplicationDecision.MergeWithExisting
+        assertEquals("美团外卖", m2.mergedMerchant)
+        assertEquals("建设银行(3086)", m2.mergedAccountHint)
+        assertEquals(247150L, m2.mergedBalanceAfterCents)
+
+        // Case 3: Duplicate Bank App Push (no balance) + SMS App Notification (exact balance) for SAME cardTail 3086
+        val ccbNoBalExisting = ccbExisting.copy(balanceAfterCents = null)
+        val smsNotifSameTx = ccbPushNotif.copy(
+            amountCents = 2850L,
+            merchant = "建设银行消费",
+            balanceAfterCents = 247150L,
+            occurredAtMillis = baseTime + 5_000L
+        )
+        val merge3 = engine.evaluateDeduplication(smsNotifSameTx, listOf(ccbNoBalExisting))
+        assertTrue(
+            merge3 is DeduplicationDecision.MergeWithExisting,
+            "Duplicate BANK_CARD notifications with identical card tail must merge and enrich balance!"
+        )
+        assertEquals(247150L, (merge3 as DeduplicationDecision.MergeWithExisting).mergedBalanceAfterCents)
+
+        // Same card, same amount, same balance (exact duplicate resend) -> IgnoreDuplicate
+        val resendSameBal = smsNotifSameTx.copy(merchant = "动账提醒", occurredAtMillis = baseTime + 8_000L)
+        val ignore3 = engine.evaluateDeduplication(resendSameBal, listOf(ccbExisting))
+        assertTrue(
+            ignore3 is DeduplicationDecision.IgnoreDuplicate || ignore3 is DeduplicationDecision.MergeWithExisting,
+            "Duplicate BANK_CARD notification with identical balance must NOT insert twice!"
+        )
+
+        // Two genuinely separate ¥28.50 swipes on the same card have DIFFERENT remaining balances -> InsertNew!
+        val secondSwipe = smsNotifSameTx.copy(balanceAfterCents = 244300L, occurredAtMillis = baseTime + 20_000L)
+        val insertDistinct = engine.evaluateDeduplication(secondSwipe, listOf(ccbExisting))
+        assertTrue(insertDistinct is DeduplicationDecision.InsertNew, "Different post-tx bank balances must NOT collapse two real swipes!")
+    }
 }

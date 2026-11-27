@@ -174,7 +174,18 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
                     }
                 } else if (isWeChatDraftObserveActivity(effectiveClass)) {
                     // Immediately capture final typed amount right when user taps "塞钱进红包" or "转账"
+                    val isRedPacketPrepare = effectiveClass.substringAfterLast('.').lowercase().let {
+                        it.contains("luckymoney") && it.contains("prepare")
+                    }
+                    if (isRedPacketPrepare) {
+                        AutoLedgerApp.instance.captureCoordinator.onWeChatRedPacketSubmitClicked()
+                    }
                     scanVisibleWindows(pkg, effectiveClass, null)
+                    // If WeChat custom keypad hid the typed red-packet amount from Accessibility,
+                    // run a single read-only cropped OCR to cache the draft total (NEVER emits until chat bubble confirms!)
+                    if (isRedPacketPrepare && !AutoLedgerApp.instance.captureCoordinator.hasFreshRedPacketDraftFast()) {
+                        mainHandler.postDelayed({ requestRedPacketDraftOcrIfMissing(effectiveClass) }, 160L)
+                    }
                 }
             }
             return
@@ -513,6 +524,48 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
         )
     }
 
+    private fun requestRedPacketDraftOcrIfMissing(expectedActivityClass: String) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        if (currentActivityPackage != AccessibilityScreenParser.PACKAGE_WECHAT) return
+        if (currentActivityClass != expectedActivityClass) return
+        val app = AutoLedgerApp.instance
+        if (app.floatingOverlay.isShowing) return
+        val coordinator = app.captureCoordinator
+        if (!coordinator.isKindaFallbackOcrEnabledFast()) return
+        if (coordinator.hasFreshRedPacketDraftFast()) return
+
+        val now = System.currentTimeMillis()
+        if (now - lastOcrExecAtMillis < 700L) return
+        lastOcrExecAtMillis = now
+        val activePeerIfFresh = if (now - lastActiveChatPeerAtMillis <= 120_000L) lastActiveChatPeer else ""
+
+        kindaOcrHelper.captureAndRecognizeCropped(
+            service = this,
+            shouldContinueAfterShutter = {
+                currentActivityPackage == AccessibilityScreenParser.PACKAGE_WECHAT &&
+                    currentActivityClass == expectedActivityClass &&
+                    !app.floatingOverlay.isShowing
+            },
+            onResult = { lines ->
+                if (lines.size >= 2) {
+                    coordinator.onWeChatDraftScreenObserved(
+                        activityClass = expectedActivityClass,
+                        screenTexts = lines,
+                        activeChatPeer = activePeerIfFresh,
+                        timestampMillis = System.currentTimeMillis()
+                    )
+                    coordinator.onWeChatRedPacketSubmitClicked()
+                }
+            },
+            onSkippedOrFailed = { reason ->
+                if (reason == "takeScreenshot_failed:2") {
+                    _canTakeScreenshot.value = false
+                }
+                coordinator.onKindaOcrSkippedOrFailed(expectedActivityClass, reason)
+            }
+        )
+    }
+
     private fun cancelPendingOcr() {
         pendingOcrRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingOcrRunnable = null
@@ -685,7 +738,11 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
             simple == "remittanceresultnewui" ||
             simple == "remittanceresultui" ||
             simple == "remittancebusiresultui" ||
-            simple == "remittancef2fresultui"
+            simple == "remittancef2fresultui" ||
+            simple == "luckymoneydetailui" ||
+            simple == "luckymoneybeforedetailui" ||
+            simple == "luckymoneydetailnewui" ||
+            simple == "luckymoneynothookreceiveui"
     }
 
     private fun isWeChatAsyncPayOrWalletActivity(className: String): Boolean {

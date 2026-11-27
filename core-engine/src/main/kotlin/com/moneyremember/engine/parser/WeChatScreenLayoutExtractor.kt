@@ -322,11 +322,17 @@ object WeChatScreenLayoutExtractor {
             }
         }
 
-        // ---- 2. Extract Red Packet Bubbles (`微信红包` / `专属红包` / `拜年红包`) ----
+        // ---- 2. Extract Red Packet Bubbles (`微信红包` / `专属红包` / `拜年红包`, including combined contentDescription) ----
         val redPacketFooters = chatNodes.filter {
             val t = it.text.trim()
-            (t == "微信红包" || t == "专属红包" || t == "拜年红包" || t == "微信红包·专属红包") &&
-                it.width < (screenWidth * 0.55).toInt()
+            val isExplicitLabel = t == "微信红包" || t == "专属红包" || t == "拜年红包" ||
+                t == "微信红包·专属红包" || t.startsWith("微信红包")
+            val isCombinedCardDesc = t.contains("微信红包") &&
+                t.length <= 60 &&
+                !t.contains("[微信红包]") &&
+                !t.contains("领取了") &&
+                !t.contains("领完了")
+            (isExplicitLabel || isCombinedCardDesc) && it.width < (screenWidth * 0.78).toInt()
         }.sortedBy { it.top }
 
         val redPacketBubbles = mutableListOf<ChatRedPacketBubble>()
@@ -345,13 +351,19 @@ object WeChatScreenLayoutExtractor {
             val bubbleTop = minOf(topNode?.top ?: (footer.top - 120), footer.top)
             val bubbleBottom = footer.bottom
 
+            val footerLines = footer.text.lines().map { it.trim() }.filter { it.isNotEmpty() }
             val rpStatus = interior
                 .firstNotNullOfOrNull { WeChatChatTransferTracker.classifyRedPacketStatus(it.text) }
+                ?: footerLines.firstNotNullOfOrNull { WeChatChatTransferTracker.classifyRedPacketStatus(it) }
                 ?: RedPacketBubbleStatus.UNOPENED
 
             val blessing = interior
                 .firstOrNull { WeChatChatTransferTracker.classifyRedPacketStatus(it.text) == null }
-                ?.text?.trim().orEmpty()
+                ?.text?.trim()
+                ?: footerLines.firstOrNull {
+                    !it.contains("微信红包") && WeChatChatTransferTracker.classifyRedPacketStatus(it) == null
+                }
+                .orEmpty()
 
             val rowAvatar = matchRowAvatar(avatars, bubbleTop, bubbleBottom)
             val side = resolveBubbleSide(rowAvatar, footer, topNode, screenWidth)

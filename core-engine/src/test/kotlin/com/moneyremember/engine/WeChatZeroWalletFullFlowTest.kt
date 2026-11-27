@@ -1560,4 +1560,80 @@ class WeChatZeroWalletFullFlowTest {
         assertEquals(TransferBubbleStatus.ACCEPTED, snap.bubbles[0].status)
         assertEquals(6600L, snap.bubbles[0].amountCents)
     }
+
+    @Test
+    fun `receiving red packet on LuckyMoneyDetailUI with avatar nodes and sending red packet via OS fingerprint both capture cleanly`() {
+        // 1. Real LuckyMoneyDetailUI ALWAYS contains claimant avatar contentDescriptions ("孙奇远头像", "蚊头像")!
+        val claimedRedPacket = engine.parseAccessibility(
+            RawAccessibilityEvent(
+                packageName = AccessibilityScreenParser.PACKAGE_WECHAT,
+                className = "com.tencent.mm.plugin.luckymoney.ui.LuckyMoneyDetailUI",
+                screenTexts = listOf(
+                    "孙奇远头像",
+                    "孙奇远的红包",
+                    "恭喜发财，大吉大利",
+                    "0.01",
+                    "已存入零钱，可直接消费",
+                    "已领取1/1个，共0.01元",
+                    "蚊头像",
+                    "蚊",
+                    "18:14",
+                    "0.01元"
+                ),
+                timestampMillis = baseMillis
+            )
+        )
+        assertNotNull(claimedRedPacket, "LuckyMoneyDetailUI containing avatar descriptions must NOT be rejected as chat room!")
+        assertEquals(1L, claimedRedPacket!!.amountCents)
+        assertEquals(TransactionType.INCOME, claimedRedPacket.type)
+        assertEquals("孙奇远的红包", claimedRedPacket.merchant)
+        assertEquals("微信零钱", claimedRedPacket.accountHint)
+
+        // 2. Sending red packet via OS Biometric/Fingerprint prompt (submitClicked=true, passwordSheetSeen=false)
+        //    + combined contentDescription bubble ("恭喜发财，大吉大利\n微信红包")
+        val draftTracker = WeChatPaymentDraftTracker()
+        val chatTracker = WeChatChatTransferTracker(zoneId = zone)
+
+        // Baseline chat was scrolled just before opening LuckyMoneyNewPrepareUI
+        chatTracker.evaluate(
+            ChatRoomTransferSnapshot("孙奇远", emptyList(), baseMillis, 2400, justScrolled = true),
+            draftTracker
+        )
+        // User enters 5.20 on LuckyMoneyNewPrepareUI (amount after submit button in tree!) and clicks 塞钱进红包
+        draftTracker.observeScreen(
+            activityClass = "com.tencent.mm.plugin.luckymoney.ui.LuckyMoneyNewPrepareUI",
+            rawTexts = listOf("发红包", "金额", "塞钱进红包", "￥5.20"),
+            activeChatPeer = "孙奇远",
+            timestampMillis = baseMillis + 1_000L
+        )
+        draftTracker.markRedPacketSubmitClicked(baseMillis + 1_200L)
+
+        // Back in chat: combined red-packet bubble node extracted via WeChatScreenLayoutExtractor
+        val rpNodes = listOf(
+            ScreenNodeInfo("返回", 20, 100, 120, 180),
+            ScreenNodeInfo("孙奇远", 180, 110, 420, 170),
+            ScreenNodeInfo("聊天信息", 950, 100, 1060, 180),
+            ScreenNodeInfo("下午6:14", 420, 1400, 660, 1450),
+            ScreenNodeInfo("恭喜发财，大吉大利\n微信红包", 310, 1520, 910, 1780, cardCenterX = 610),
+            ScreenNodeInfo("蚊头像", 930, 1520, 1040, 1630, isAvatar = true),
+            ScreenNodeInfo("按住 说话", 180, 2240, 860, 2340)
+        )
+        val (rpSnap, _) = WeChatScreenLayoutExtractor.extractChatRoomSnapshot(
+            peerName = "孙奇远",
+            nodes = rpNodes,
+            screenWidth = 1080,
+            screenHeight = 2400,
+            timestampMillis = baseMillis + 3_000L,
+            justScrolled = false
+        )
+        assertEquals(1, rpSnap.redPacketBubbles.size, "Combined contentDescription red packet bubble must be extracted!")
+        assertEquals(ChatBubbleSide.RIGHT, rpSnap.redPacketBubbles[0].side)
+
+        val rpEmitted = chatTracker.evaluate(rpSnap, draftTracker)
+        assertEquals(1, rpEmitted.size, "Red packet sent via OS biometric prompt (submitClicked=true) must be recorded!")
+        assertEquals(520L, rpEmitted[0].transaction.amountCents)
+        assertEquals(TransactionType.EXPENSE, rpEmitted[0].transaction.type)
+        assertEquals("孙奇远", rpEmitted[0].transaction.merchant)
+        assertEquals("微信零钱", rpEmitted[0].transaction.accountHint)
+    }
 }

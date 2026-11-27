@@ -177,6 +177,13 @@ class CaptureCoordinator(
         weChatChatTracker.onReturnedToHomeTabs()
     }
 
+    fun onWeChatRedPacketSubmitClicked() {
+        paymentDraftTracker.markRedPacketSubmitClicked(System.currentTimeMillis())
+    }
+
+    fun hasFreshRedPacketDraftFast(): Boolean =
+        paymentDraftTracker.hasFreshRedPacketDraft(System.currentTimeMillis())
+
     fun onWeChatDraftScreenObserved(
         activityClass: String,
         screenTexts: List<String>,

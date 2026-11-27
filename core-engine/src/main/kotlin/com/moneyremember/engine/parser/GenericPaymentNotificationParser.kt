@@ -102,13 +102,30 @@ object GenericPaymentNotificationParser {
 
         val cardTail = AmountExtractor.extractCardTail(combined)
         val accountHint = if (cardTail != null) "${bankMeta.second}($cardTail)" else bankMeta.second
+        val cleanTitle = event.title.trim()
+        val isGenericBankTitle = cleanTitle.isBlank() ||
+            cleanTitle.length > 18 ||
+            cleanTitle.endsWith("提醒") ||
+            cleanTitle.endsWith("通知") ||
+            cleanTitle == bankMeta.second
+        val resolvedMerchant = if (!isGenericBankTitle) {
+            cleanTitle
+        } else {
+            val suffix = when (type) {
+                TransactionType.INCOME -> "入账"
+                TransactionType.REFUND -> "退款"
+                TransactionType.TRANSFER -> "转账"
+                TransactionType.EXPENSE -> "消费"
+            }
+            "${bankMeta.second}$suffix"
+        }
 
         return ParsedTransaction(
             amountCents = amountCents,
             type = type,
             platform = bankMeta.first,
             captureSource = CaptureSource.NOTIFICATION,
-            merchant = if (event.title.isNotBlank() && event.title.length <= 18) event.title else bankMeta.second,
+            merchant = resolvedMerchant,
             accountHint = accountHint,
             cardTail = cardTail,
             balanceAfterCents = AmountExtractor.extractBalanceCents(combined),

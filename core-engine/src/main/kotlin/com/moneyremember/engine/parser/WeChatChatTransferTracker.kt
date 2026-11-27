@@ -607,8 +607,9 @@ class WeChatChatTransferTracker(
                         lastRp.topPx > prevLastRp.topPx + 150 &&
                         (snapshot.screenHeightPx <= 0 || lastRp.bottomPx >= (snapshot.screenHeightPx * 0.45).toInt())
 
+                    val confirmedByDraftAction = activeRpDraft.passwordSheetSeen || activeRpDraft.submitClicked
                     val newRightRedPacketConfirmed = (canTrustLiveAppend && ((rpNotPulledDown && (curRightRpCount > prevRightRpCount || rpAppendedWhileFull)) || rpReplacedTopWithNewBottom)) ||
-                        ((prev == null || prev.justScrolled || reenteredFromHome) && activeRpDraft.passwordSheetSeen && lastRp.status == RedPacketBubbleStatus.UNOPENED)
+                        (confirmedByDraftAction && lastRp.status == RedPacketBubbleStatus.UNOPENED && (prev == null || prev.justScrolled || reenteredFromHome || curRightRpCount > prevRightRpCount || rpAppendedWhileFull || rpReplacedTopWithNewBottom))
 
                     if (newRightRedPacketConfirmed) {
                         val consumed = draftTracker.consumeRedPacketDraft(resolvedPeer, now)

@@ -162,10 +162,28 @@ object AccessibilityScreenParser {
 
         if (rawTokens.size < 2) return null
 
-        // Safety net: reject chat-room dumps containing avatar descriptions (e.g. "孙奇远头像", "蚊头像")
-        if (rawTokens.any { it.endsWith("头像") }) return null
+        // Safety net: reject chat-room dumps containing avatar descriptions (e.g. "孙奇远头像", "蚊头像"),
+        // EXCEPT on explicit non-chat payment / red-packet detail screens (e.g. LuckyMoneyDetailUI ALWAYS
+        // displays claimant avatars like "蚊头像"/"孙奇远头像" alongside "已存入零钱"!).
+        val isNonChatDetailOrResultScreen = clsSimple.contains("luckymoney") ||
+            clsSimple.contains("remittancedetail") ||
+            clsSimple.contains("collectmain") ||
+            clsSimple == "uipagefragmentactivity" ||
+            clsSimple.contains("walletorderinfo") ||
+            rawTokens.any {
+                it.endsWith("的红包") ||
+                    it.contains("已存入零钱") ||
+                    it.contains("资金已存入零钱") ||
+                    it.contains("可直接消费") ||
+                    it.contains("可用于发红包") ||
+                    ocrPaySuccessRegex.matches(it)
+            }
+        if (!isNonChatDetailOrResultScreen && rawTokens.any { it.endsWith("头像") }) return null
 
-        val tokens = mergeSplitCurrencyTokens(rawTokens)
+        val cleanedRawTokens = rawTokens.filterNot { it.endsWith("头像") }
+        if (cleanedRawTokens.size < 2) return null
+
+        val tokens = mergeSplitCurrencyTokens(cleanedRawTokens)
         val joined = tokens.joinToString("\n")
 
         // Block WeChat Wallet balance overview page ONLY when it has both "我的零钱" and wallet action buttons ("充值"/"提现")
@@ -312,7 +330,13 @@ object AccessibilityScreenParser {
         }
 
         val hasStoredToWallet = tokens.any {
-            it.contains("已存入零钱") || it.contains("资金已存入零钱") || it.contains("存入零钱") || it.contains("可直接消费")
+            it.contains("已存入零钱") ||
+                it.contains("资金已存入零钱") ||
+                it.contains("存入零钱") ||
+                it.contains("可直接消费") ||
+                it.contains("可用于发红包") ||
+                it.contains("可直接使用") ||
+                it.contains("已转入零钱")
         }
 
         // Red packet detail screens (`LuckyMoneyDetailUI` / `XXX的红包` / `发出的红包` / `N个红包共...`):
@@ -503,13 +527,23 @@ object AccessibilityScreenParser {
 
     private fun extractRedPacketIncomeAmount(tokens: List<String>): Long? {
         val storedIdx = tokens.indexOfFirst {
-            it.contains("已存入零钱") || it.contains("资金已存入零钱") || it.contains("可直接消费")
+            it.contains("已存入零钱") ||
+                it.contains("资金已存入零钱") ||
+                it.contains("存入零钱") ||
+                it.contains("可直接消费") ||
+                it.contains("可用于发红包") ||
+                it.contains("可直接使用") ||
+                it.contains("已转入零钱")
         }
         if (storedIdx > 0) {
-            for (i in (storedIdx - 1) downTo maxOf(0, storedIdx - 4)) {
+            for (i in (storedIdx - 1) downTo maxOf(0, storedIdx - 5)) {
                 val t = tokens[i]
-                if (t.contains("共") || t.contains("优惠")) continue
+                if (t.contains("共") || t.contains("优惠") || t.contains("个红包")) continue
                 AmountExtractor.extractStandaloneAmountCents(t)?.let { return it }
+                // WeChat LuckyMoneyDetailUI often renders big gold amount "0.01" as a bare decimal above "已存入零钱"
+                if (t.matches(Regex("""^\d{1,5}\.\d{1,2}$"""))) {
+                    com.moneyremember.engine.model.MoneyFormat.parseYuanToCents(t)?.let { return it }
+                }
             }
         }
         return null

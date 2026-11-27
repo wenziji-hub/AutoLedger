@@ -18,11 +18,18 @@ object TransactionDeduplicator {
         "微信二维码收款", "微信收款码收款", "微信红包", "微信红包退款", "微信退款",
         "微信零钱收款", "微信零钱支出", "微信零钱变动", "微信好友转账",
         "支付宝", "支付宝付款", "支付宝支付", "支付宝收款", "支付宝快捷支付", "支付宝退款",
-        "银联/云闪付", "云闪付", "美团支付", "京东支付"
+        "银联/云闪付", "云闪付", "美团支付", "京东支付",
+        "动账提醒", "交易提醒", "消费提醒", "动账通知", "账户变动提醒",
+        "储蓄卡动账提醒", "信用卡动账提醒", "账户动账提醒", "资金变动提醒", "银行动账提醒",
+        "银行消费", "银行入账"
     )
 
     private val genericAccounts = setOf(
         "微信支付", "支付宝", "其他", "银行卡", "默认账户"
+    )
+
+    private val defaultWalletAccounts = setOf(
+        "微信零钱", "微信支付", "支付宝", "支付宝余额"
     )
 
     fun evaluate(
@@ -119,6 +126,22 @@ object TransactionDeduplicator {
             return arePlatformsCompatible(existing, candidate)
         }
 
+        // Cross-platform Bank App Push / SMS-App Notification + WeChat / Alipay / UnionPay Notification:
+        // Both arrive via CaptureSource.NOTIFICATION (different platforms: BANK_CARD <-> WECHAT/ALIPAY/etc.)!
+        if (existing.platform != candidate.platform && arePlatformsCompatible(existing, candidate)) {
+            return true
+        }
+
+        // Duplicate Bank notifications for the same card payment (e.g., Bank App push + SMS-App notification,
+        // both BANK_CARD + NOTIFICATION with the same 4-digit card tail within windowMillis)
+        if (existing.platform == PaymentPlatform.BANK_CARD &&
+            candidate.platform == PaymentPlatform.BANK_CARD &&
+            !existing.cardTail.isNullOrBlank() &&
+            existing.cardTail == candidate.cardTail
+        ) {
+            return true
+        }
+
         // Same source within tight 15s window & identical merchant & platform => likely duplicate notification resend
         if (timeDelta <= 15_000L &&
             existing.platform == candidate.platform &&
@@ -200,9 +223,19 @@ object TransactionDeduplicator {
         }
     }
 
+    private fun isGenericMerchantName(name: String): Boolean {
+        val trimmed = name.trim()
+        return trimmed in genericMerchants ||
+            trimmed.endsWith("消费") ||
+            trimmed.endsWith("入账") ||
+            trimmed.endsWith("提醒") ||
+            trimmed.endsWith("通知") ||
+            trimmed.endsWith("银行")
+    }
+
     private fun chooseBetterMerchant(existing: String, incoming: String): String {
-        val existingGeneric = existing in genericMerchants || existing.endsWith("消费") || existing.endsWith("入账")
-        val incomingGeneric = incoming in genericMerchants || incoming.endsWith("消费") || incoming.endsWith("入账")
+        val existingGeneric = isGenericMerchantName(existing)
+        val incomingGeneric = isGenericMerchantName(incoming)
         return when {
             existingGeneric && !incomingGeneric -> incoming
             !existingGeneric && incomingGeneric -> existing
@@ -216,6 +249,11 @@ object TransactionDeduplicator {
         val incomingHasCardTail = incoming.contains(Regex("""\d{4}"""))
         if (!existingHasCardTail && incomingHasCardTail) return incoming
         if (existingHasCardTail && !incomingHasCardTail) return existing
+
+        val existingIsBank = existing.contains("银行") || existing.contains("储蓄卡") || existing.contains("信用卡") || existing.contains("借记卡")
+        val incomingIsBank = incoming.contains("银行") || incoming.contains("储蓄卡") || incoming.contains("信用卡") || incoming.contains("借记卡")
+        if (!existingIsBank && incomingIsBank && existing in defaultWalletAccounts) return incoming
+        if (existingIsBank && !incomingIsBank && incoming in defaultWalletAccounts) return existing
 
         val existingGeneric = existing in genericAccounts
         val incomingGeneric = incoming in genericAccounts

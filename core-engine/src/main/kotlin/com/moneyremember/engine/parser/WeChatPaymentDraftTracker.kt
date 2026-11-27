@@ -16,7 +16,8 @@ data class WeChatPaymentDraft(
     val accountHint: String?,
     val armedAtMillis: Long,
     val passwordSheetSeen: Boolean = false,
-    val chatRoomPeer: String = ""
+    val chatRoomPeer: String = "",
+    val submitClicked: Boolean = false
 )
 
 data class CachedPaymentMethod(
@@ -139,7 +140,9 @@ class WeChatPaymentDraftTracker {
                     armedAtMillis = timestampMillis,
                     passwordSheetSeen = activeRedPacketDraft?.passwordSheetSeen == true &&
                         activeRedPacketDraft?.amountCents == totalCents,
-                    chatRoomPeer = activeChatPeer.trim()
+                    chatRoomPeer = activeChatPeer.trim(),
+                    submitClicked = activeRedPacketDraft?.submitClicked == true &&
+                        activeRedPacketDraft?.amountCents == totalCents
                 )
                 return WeChatDraftKind.RED_PACKET
             }
@@ -201,6 +204,21 @@ class WeChatPaymentDraftTracker {
         }
 
         return null
+    }
+
+    @Synchronized
+    fun markRedPacketSubmitClicked(timestampMillis: Long) {
+        pruneExpired(timestampMillis)
+        activeRedPacketDraft = activeRedPacketDraft?.copy(
+            submitClicked = true,
+            armedAtMillis = timestampMillis
+        )
+    }
+
+    @Synchronized
+    fun hasFreshRedPacketDraft(timestampMillis: Long): Boolean {
+        pruneExpired(timestampMillis)
+        return activeRedPacketDraft != null
     }
 
     @Synchronized
@@ -334,6 +352,16 @@ class WeChatPaymentDraftTracker {
                     AmountExtractor.extractStandaloneAmountCents(t)?.let { if (it > 0L) return it }
                 }
             }
+            // Also scan after "塞钱进红包" in case layout traversal visits the button before the total preview!
+            if (submitIdx in 0 until tokens.lastIndex) {
+                for (i in (submitIdx + 1)..tokens.lastIndex) {
+                    val t = tokens[i]
+                    if (t.contains("剩余") || t.contains("余额")) continue
+                    if (t.startsWith("¥") || t.startsWith("￥")) {
+                        AmountExtractor.extractStandaloneAmountCents(t)?.let { if (it > 0L) return it }
+                    }
+                }
+            }
 
             // 2. Explicit "总金额" label (拼手气红包)
             extractFieldValue(tokens, listOf("总金额"))?.let { v ->
@@ -360,8 +388,9 @@ class WeChatPaymentDraftTracker {
                 MoneyFormat.parseYuanToCents(v.removeSuffix("元"))?.let { if (it > 0L) return it }
             }
 
-            // 5. Fallback: any standalone currency amount near bottom (excluding balance hints)
+            // 5. Fallback: any standalone currency amount (excluding balance hints)
             return extractNonBalanceAmount(tokens.take(searchLimit).asReversed())
+                ?: extractNonBalanceAmount(tokens.asReversed())
         }
 
         internal fun extractTransferPrepareAmount(tokens: List<String>): Long? {
