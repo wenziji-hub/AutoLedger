@@ -401,6 +401,17 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch { settingsStore.setKindaFallbackOcrEnabled(enabled) }
     }
 
+    fun toggleWalletDetailSync(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsStore.setWalletDetailSyncEnabled(enabled)
+            _statusBanner.value = if (enabled) {
+                "已开启：查看微信零钱明细时自动补录漏记账单"
+            } else {
+                "已关闭：不再扫描微信零钱明细历史流水，仅实时记录新交易"
+            }
+        }
+    }
+
     fun toggleForegroundGuard(enabled: Boolean) {
         viewModelScope.launch {
             settingsStore.setForegroundGuardEnabled(enabled)

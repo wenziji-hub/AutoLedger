@@ -212,7 +212,7 @@ fun GuardCenterScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text("全自动防漏记账中心", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
                             Text(
-                                text = "无障碍优先（转账/发收红包/退还/收付款/微信支付服务号/零钱明细）+ 加密支付页精准兜底 + 通知/短信去重",
+                                text = "无障碍优先（转账/发收红包/退还/收付款/微信支付服务号）+ 加密支付页精准兜底 + 通知/短信去重",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -700,6 +700,12 @@ fun GuardCenterScreen(
                             Text("去重开无障碍服务以激活加密页兜底 →", color = WarningAmber, fontWeight = FontWeight.Medium)
                         }
                     }
+                    SettingToggleRow(
+                        title = "浏览零钱明细时自动补录（默认关闭）",
+                        subtitle = "关闭后绝不自动扫描微信零钱明细历史流水，只记录实时发生的交易",
+                        checked = settings.walletDetailSyncEnabled,
+                        onCheckedChange = { viewModel.toggleWalletDetailSync(it) }
+                    )
                     SettingToggleRow(
                         title = "银行短信兜底捕获",
                         subtitle = "与微信/支付宝跨源自动去重合并，并实时同步银行卡余额",

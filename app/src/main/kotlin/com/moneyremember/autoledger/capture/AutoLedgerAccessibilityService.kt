@@ -475,11 +475,14 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
                 // If Kinda whitelisted Activity exposed only partial/unparseable nodes (e.g. just "完成" or back button)
                 // and is NOT currently showing a pre-payment password sheet — OR if we JUST came from LuckyMoneyPrepareUI
                 // and still need read-only draft amount/method off the Kinda confirmation sheet — trigger surgical cropped OCR!
+                val isDisabledWalletDetailScreen = !AutoLedgerApp.instance.captureCoordinator.isWalletDetailSyncEnabledFast() &&
+                    collectedTexts.any { it == "零钱明细" || it == "零钱通明细" }
                 val needsRedPacketSheetOcr = isCurrentlyPrePaymentSheet &&
                     (now - lastRedPacketPrepareAtMillis) <= 20_000L &&
                     !AutoLedgerApp.instance.captureCoordinator.hasFreshRedPacketDraftFast()
                 if (packageName == AccessibilityScreenParser.PACKAGE_WECHAT &&
                     isKindaOcrWhitelistedActivity(activeClass) &&
+                    !isDisabledWalletDetailScreen &&
                     (!isCurrentlyPrePaymentSheet || needsRedPacketSheetOcr) &&
                     (now - lastWindowCapturedAtMillis) > WINDOW_CAPTURED_COOLDOWN_MS
                 ) {

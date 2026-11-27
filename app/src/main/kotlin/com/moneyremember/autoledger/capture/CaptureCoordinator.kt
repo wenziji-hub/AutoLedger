@@ -68,6 +68,9 @@ class CaptureCoordinator(
     private var cachedKindaFallbackOcrEnabled: Boolean = true
 
     @Volatile
+    private var cachedWalletDetailSyncEnabled: Boolean = false
+
+    @Volatile
     private var lastOcrErrorLoggedAtMillis: Long = 0L
 
     init {
@@ -75,12 +78,16 @@ class CaptureCoordinator(
             settingsStore.settingsFlow.collectLatest { settings ->
                 cachedAutoCaptureEnabled = settings.autoCaptureEnabled
                 cachedKindaFallbackOcrEnabled = settings.kindaFallbackOcrEnabled
+                cachedWalletDetailSyncEnabled = settings.walletDetailSyncEnabled
             }
         }
     }
 
     fun isKindaFallbackOcrEnabledFast(): Boolean =
         cachedAutoCaptureEnabled && cachedKindaFallbackOcrEnabled
+
+    fun isWalletDetailSyncEnabledFast(): Boolean =
+        cachedAutoCaptureEnabled && cachedWalletDetailSyncEnabled
 
     fun onNotificationReceived(event: RawNotificationEvent) {
         scope.launch {
@@ -307,12 +314,14 @@ class CaptureCoordinator(
                 )
             }
 
-            // 1. Incremental sync on WeChat 「零钱明细」 / 「零钱通明细」
+            // 1. Optional incremental sync on WeChat 「零钱明细」 / 「零钱通明细」 (OFF by default to prevent bulk history imports)
             val walletDetailBatch = WeChatWalletDetailParser.parse(event)
             if (walletDetailBatch != null) {
-                val synced = repository.syncWeChatWalletDetailBatch(walletDetailBatch)
-                if (synced > 0) {
-                    CaptureGuardService.refreshNotification(context)
+                if (settings.walletDetailSyncEnabled) {
+                    val synced = repository.syncWeChatWalletDetailBatch(walletDetailBatch)
+                    if (synced > 0) {
+                        CaptureGuardService.refreshNotification(context)
+                    }
                 }
                 return@launch
             }
@@ -383,13 +392,15 @@ class CaptureCoordinator(
                 timestampMillis = timestampMillis
             )
 
-            // 2. If Kinda UIPageFragmentActivity is actually showing 「零钱明细」, sync rows & balance!
+            // 2. If Kinda UIPageFragmentActivity is actually showing 「零钱明细」, sync ONLY when opt-in switch is enabled!
             val walletDetailBatch = WeChatWalletDetailParser.parse(ocrEvent, captureSource = CaptureSource.OCR)
             if (walletDetailBatch != null) {
                 onCaptured()
-                val synced = repository.syncWeChatWalletDetailBatch(walletDetailBatch)
-                if (synced > 0) {
-                    CaptureGuardService.refreshNotification(context)
+                if (settings.walletDetailSyncEnabled) {
+                    val synced = repository.syncWeChatWalletDetailBatch(walletDetailBatch)
+                    if (synced > 0) {
+                        CaptureGuardService.refreshNotification(context)
+                    }
                 }
                 return@launch
             }
