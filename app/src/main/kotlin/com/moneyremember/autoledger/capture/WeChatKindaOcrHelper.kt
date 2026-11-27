@@ -96,10 +96,11 @@ class WeChatKindaOcrHelper {
                                 return
                             }
 
-                            // Crop out top 10.5% (status bar + HyperOS Dynamic Island) & bottom 7% (nav bar)
+                            // Crop out top 7.0% (status bar + HyperOS Dynamic Island) & bottom 7% (nav bar)
+                            // Note: keep top crop <= 7.0% so WeChat's "✓ 支付成功" header (~9-11%) is NEVER clipped!
                             val w = softBitmap.width
                             val h = softBitmap.height
-                            val cropTop = (h * 0.105f).toInt().coerceIn(0, h / 3)
+                            val cropTop = (h * 0.070f).toInt().coerceIn(0, h / 4)
                             val cropBottom = (h * 0.93f).toInt().coerceIn(cropTop + 100, h)
                             val cropHeight = (cropBottom - cropTop).coerceAtLeast(100)
 

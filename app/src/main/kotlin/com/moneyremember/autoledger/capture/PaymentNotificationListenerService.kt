@@ -117,7 +117,7 @@ class PaymentNotificationListenerService : NotificationListenerService() {
     }
 
     companion object {
-        private const val TOGGLE_COOLDOWN_MS = 12_000L
+        private const val TOGGLE_COOLDOWN_MS = 5 * 60 * 1000L
 
         private val mainHandler = Handler(Looper.getMainLooper())
         private val isSelfToggling = AtomicBoolean(false)

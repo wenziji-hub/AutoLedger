@@ -69,7 +69,7 @@ object AccessibilityScreenParser {
     private val cnDateTimeRegex = Regex("""(\d{4})年(\d{1,2})月(\d{1,2})日\s*(\d{1,2}):(\d{2})(?::(\d{2}))?""")
     private val isoDateTimeRegex = Regex("""(\d{4})[-/](\d{1,2})[-/](\d{1,2})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?""")
     private val monthDayDateRegex = Regex("""(\d{1,2})月(\d{1,2})日\s+(\d{1,2}):(\d{2})""")
-    private val ocrDecimalWithORegex = Regex("""^([+-]?[¥￥Yy羊]?\s*)([\d,Oo]+\.[\dOo]{1,2})(\s*元?)$""")
+    private val ocrDecimalWithORegex = Regex("""^([+-]?[¥￥*＊×XxVvYy〒羊半平]?\s*)([\d,Oo]+\.[\dOo]{1,2})(\s*元?)$""")
     private val groupRedPacketTotalRegex = Regex("""共\s*[¥￥]?\d""")
 
     fun isPrePaymentBlockerScreen(screenTexts: List<String>): Boolean {
@@ -250,10 +250,11 @@ object AccessibilityScreenParser {
             val current = normalizeOcrCurrencyToken(tokens[i])
             val next = tokens.getOrNull(i + 1)?.trim()
             if ((current == "￥" || current == "¥" || current == "Y" || current == "y" ||
+                    current == "*" || current == "＊" || current == "×" || current == "羊" ||
                     current == "-￥" || current == "+￥" || current == "-¥" || current == "+¥") &&
                 next != null && next.matches(Regex("""^\d[\d,]*(?:\.\d{1,2})?$"""))
             ) {
-                val prefix = if (current == "Y" || current == "y") "¥" else current
+                val prefix = if (current in setOf("Y", "y", "*", "＊", "×", "羊")) "¥" else current
                 result.add("$prefix$next")
                 i += 2
             } else if (current.matches(Regex("""^[+-]?\d[\d,]*(?:\.\d{1,2})?$""")) && next == "元") {
@@ -269,9 +270,10 @@ object AccessibilityScreenParser {
 
     private fun normalizeOcrCurrencyToken(raw: String): String {
         val cleaned = raw.trim()
-        val ocrPrefixMatch = Regex("""^([+-]?)[Yy羊]\s*(\d[\d,]*\.\d{1,2})$""").matchEntire(cleaned)
+        // ML Kit Chinese OCR frequently misreads WeChat's custom bold "￥" glyph as "*", "＊", "×", "Y", "V", "X", "羊", "〒", "半", "平"
+        val ocrPrefixMatch = Regex("""^([+-]?)[*＊×XxVvYy〒羊半平]\s*(\d[\d,]*\.\d{1,2})(\s*元?)$""").matchEntire(cleaned)
         if (ocrPrefixMatch != null) {
-            return "${ocrPrefixMatch.groupValues[1]}¥${ocrPrefixMatch.groupValues[2]}"
+            return "${ocrPrefixMatch.groupValues[1]}¥${ocrPrefixMatch.groupValues[2]}${ocrPrefixMatch.groupValues[3]}"
         }
         return cleaned
     }

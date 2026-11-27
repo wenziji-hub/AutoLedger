@@ -1722,4 +1722,37 @@ class WeChatZeroWalletFullFlowTest {
         assertEquals(1L, ocrDraft!!.amountCents)
         assertEquals("微信零钱", ocrDraft.accountHint)
     }
+
+    @Test
+    fun `real-world Kinda OCR misreading currency symbol as asterisk (*0_01) parses transfer and red-packet draft`() {
+        // Exact real-phone OCR log captured on 2026-11-28 01:43:35:
+        // "待孙奇远确认收款 | *0.01 | 完成" (top "支付成功" clipped & "￥" OCR'd as "*")
+        val transferTx = engine.parseAccessibility(
+            event = RawAccessibilityEvent(
+                packageName = AccessibilityScreenParser.PACKAGE_WECHAT,
+                className = "com.tencent.kinda.framework.widget.base.UIPageFragmentActivity",
+                screenTexts = listOf("待孙奇远确认收款", "*0.01", "完成"),
+                timestampMillis = baseMillis
+            ),
+            captureSource = CaptureSource.OCR
+        )
+        assertNotNull(transferTx, "OCR '*0.01' on '待孙奇远确认收款 | *0.01 | 完成' must parse cleanly!")
+        assertEquals(1L, transferTx!!.amountCents)
+        assertEquals(TransactionType.EXPENSE, transferTx.type)
+        assertEquals("孙奇远", transferTx.merchant)
+        assertEquals(CaptureSource.OCR, transferTx.captureSource)
+
+        // Same ML Kit "*" misread on Kinda red-packet confirmation sheet ("微信红包 | *0.01 | 零钱 | 使用密码")
+        val draftTracker = WeChatPaymentDraftTracker()
+        draftTracker.observeScreen(
+            activityClass = "com.tencent.kinda.framework.widget.base.UIPageFragmentActivity",
+            rawTexts = listOf("微信红包", "*0.01", "付款方式", "零钱", "使用密码"),
+            activeChatPeer = "孙奇远",
+            timestampMillis = baseMillis + 500L
+        )
+        val rpDraft = draftTracker.peekActiveRedPacketDraft(baseMillis + 600L)
+        assertNotNull(rpDraft, "Kinda OCR sheet with '*0.01' must cache red-packet draft!")
+        assertEquals(1L, rpDraft!!.amountCents)
+        assertEquals("微信零钱", rpDraft.accountHint)
+    }
 }
