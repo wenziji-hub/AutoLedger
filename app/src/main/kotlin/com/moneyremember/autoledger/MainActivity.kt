@@ -58,12 +58,16 @@ class MainActivity : ComponentActivity() {
 
     private val viewModel: LedgerViewModel by viewModels()
 
+    @Volatile
+    private var cachedExcludeFromRecents: Boolean = true
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
         lifecycleScope.launch {
             (application as AutoLedgerApp).settingsStore.settingsFlow.collect { s ->
+                cachedExcludeFromRecents = s.excludeFromRecents
                 applyExcludeFromRecents(s.excludeFromRecents)
             }
         }
@@ -78,14 +82,25 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         viewModel.refreshHealthStatus()
-        PaymentNotificationListenerService.requestRebindSafe(this)
+        PaymentNotificationListenerService.ensureBoundOrRevive(this, forceToggle = false)
         lifecycleScope.launch {
             val s = (application as AutoLedgerApp).settingsStore.current()
+            cachedExcludeFromRecents = s.excludeFromRecents
             applyExcludeFromRecents(s.excludeFromRecents)
             if (s.autoCaptureEnabled && s.foregroundGuardEnabled) {
                 CaptureGuardService.start(this@MainActivity)
             }
         }
+    }
+
+    override fun onPause() {
+        applyExcludeFromRecents(cachedExcludeFromRecents)
+        super.onPause()
+    }
+
+    override fun onStop() {
+        applyExcludeFromRecents(cachedExcludeFromRecents)
+        super.onStop()
     }
 
     private fun applyExcludeFromRecents(exclude: Boolean) {

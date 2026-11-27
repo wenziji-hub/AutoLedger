@@ -262,15 +262,29 @@ fun GuardCenterScreen(
                     PermissionRow(
                         title = "2. 通知使用权（最关键）",
                         subtitle = if (health.isNotificationZombie) {
-                            "系统开关虽开，但监听连接已断开！请重开一次恢复"
+                            "系统开关虽开，但后台清理导致监听假死！点右侧「一键重连」自动唤醒，无需手动重开关"
                         } else {
                             "捕获微信收款、支付宝到账、免密自动扣费与银行App动账"
                         },
                         granted = health.notificationLiveConnected,
                         statusOverride = if (health.isNotificationZombie) "已断开" else null,
-                        actionLabel = if (health.isNotificationZombie) "去重开" else "去开启",
-                        onAction = { PermissionGuardHelper.openNotificationListenerSettings(context) }
+                        actionLabel = if (health.isNotificationZombie) "一键重连" else "去开启",
+                        onAction = {
+                            if (health.isNotificationZombie) {
+                                viewModel.reviveNotificationListenerNow()
+                            } else {
+                                PermissionGuardHelper.openNotificationListenerSettings(context)
+                            }
+                        }
                     )
+                    if (health.isNotificationZombie) {
+                        TextButton(
+                            onClick = { PermissionGuardHelper.openNotificationListenerSettings(context) },
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                        ) {
+                            Text("若仍未恢复，点此去系统设置手动重开 →", fontSize = 12.sp)
+                        }
+                    }
                     HorizontalDivider()
                     PermissionRow(
                         title = "3. 悬浮窗权限",
@@ -315,11 +329,24 @@ fun GuardCenterScreen(
                             .background(MaterialTheme.colorScheme.surfaceVariant)
                             .padding(10.dp)
                     )
-                    OutlinedButton(
-                        onClick = { PermissionGuardHelper.openOemAutoStartSettings(context) },
-                        modifier = Modifier.fillMaxWidth()
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Text("一键前往手机「自启动 / 后台管理」防清后台")
+                        OutlinedButton(
+                            onClick = { PermissionGuardHelper.openOemAutoStartSettings(context) },
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp)
+                        ) {
+                            Text("① 开启自启动", fontSize = 12.sp)
+                        }
+                        OutlinedButton(
+                            onClick = { PermissionGuardHelper.openXiaomiBatterySaverSettings(context) },
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp)
+                        ) {
+                            Text("② 设省电无限制", fontSize = 12.sp)
+                        }
                     }
                 }
             }

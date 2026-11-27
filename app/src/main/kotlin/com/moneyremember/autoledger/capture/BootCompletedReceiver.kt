@@ -21,10 +21,14 @@ class BootCompletedReceiver : BroadcastReceiver() {
             CoroutineScope(Dispatchers.IO).launch {
                 try {
                     val settings = AutoLedgerApp.instance.settingsStore.current()
-                    if (settings.autoCaptureEnabled && settings.foregroundGuardEnabled) {
-                        CaptureGuardService.start(context)
+                    if (settings.autoCaptureEnabled) {
+                        if (settings.foregroundGuardEnabled) {
+                            CaptureGuardService.start(context)
+                        }
+                        GuardWatchdogJobService.schedule(context)
+                        PaymentNotificationListenerService.ensureBoundOrRevive(context, forceToggle = false)
+                        PermissionGuardHelper.tryAutoRestoreAccessibilityIfPermitted(context)
                     }
-                    PaymentNotificationListenerService.requestRebindSafe(context)
                 } finally {
                     pending.finish()
                 }

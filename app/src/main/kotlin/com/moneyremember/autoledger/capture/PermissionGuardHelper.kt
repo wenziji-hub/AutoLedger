@@ -174,18 +174,94 @@ object PermissionGuardHelper {
         }
 
         // Universal fallback: App Details page (where users set Battery -> Unrestricted & Auto-start)
+        openAppDetailsSettings(context)
+    }
+
+    /**
+     * Opens Xiaomi / HyperOS per-app Battery Saver ("省电策略 -> 无限制") page directly,
+     * falling back to the system App Details page on other brands.
+     */
+    fun openXiaomiBatterySaverSettings(context: Context) {
+        val miuiPowerIntent = Intent().apply {
+            component = ComponentName(
+                "com.miui.powerkeeper",
+                "com.miui.powerkeeper.ui.HiddenAppsConfigActivity"
+            )
+            putExtra("package_name", context.packageName)
+            putExtra("package_label", "自动记账")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        if (runCatching { context.startActivity(miuiPowerIntent) }.isSuccess) return
+        openAppDetailsSettings(context)
+    }
+
+    fun openAppDetailsSettings(context: Context) {
         val fallback = Intent(
             Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
             Uri.parse("package:${context.packageName}")
         ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        context.startActivity(fallback)
+        runCatching { context.startActivity(fallback) }
+    }
+
+    /**
+     * If the user explicitly granted `android.permission.WRITE_SECURE_SETTINGS` via ADB
+     * (`adb shell pm grant com.moneyremember.autoledger android.permission.WRITE_SECURE_SETTINGS`),
+     * automatically restores our AccessibilityService if the ROM turned it off on cleanup.
+     * Safely no-ops when the permission is not granted.
+     */
+    fun tryAutoRestoreAccessibilityIfPermitted(context: Context): Boolean {
+        if (ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.WRITE_SECURE_SETTINGS
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return false
+        }
+        return runCatching {
+            val componentId = "${context.packageName}/${AutoLedgerAccessibilityService::class.java.name}"
+            val current = Settings.Secure.getString(
+                context.contentResolver,
+                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+            ).orEmpty()
+            val list = current.split(':').filter { it.isNotBlank() }.toMutableList()
+            val alreadyInList = list.any {
+                it.equals(componentId, ignoreCase = true) ||
+                    it.equals("${context.packageName}/.capture.AutoLedgerAccessibilityService", ignoreCase = true)
+            }
+            if (!alreadyInList) {
+                list.add(componentId)
+                Settings.Secure.putString(
+                    context.contentResolver,
+                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+                    list.joinToString(":")
+                )
+            } else if (!AutoLedgerAccessibilityService.isConnected.value) {
+                // Re-write setting once to jolt AccessibilityManagerService out of zombie state
+                val withoutSelf = list.filterNot {
+                    it.equals(componentId, ignoreCase = true) ||
+                        it.equals("${context.packageName}/.capture.AutoLedgerAccessibilityService", ignoreCase = true)
+                }
+                Settings.Secure.putString(
+                    context.contentResolver,
+                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+                    withoutSelf.joinToString(":")
+                )
+                Settings.Secure.putString(
+                    context.contentResolver,
+                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+                    (withoutSelf + componentId).joinToString(":")
+                )
+            }
+            Settings.Secure.putInt(context.contentResolver, Settings.Secure.ACCESSIBILITY_ENABLED, 1)
+            true
+        }.getOrDefault(false)
     }
 
     private fun detectOemKeepAliveTip(): String {
         val brand = "${Build.MANUFACTURER} ${Build.BRAND}".lowercase()
         return when {
             brand.contains("xiaomi") || brand.contains("redmi") || brand.contains("poco") ->
-                "小米/HyperOS 防清后台必做：1) 开启下方「隐藏最近任务卡片」；2) 点上方「开启自启动」允许自启动；3) 省电策略选「无限制」。"
+                "小米/HyperOS 彻底不断线必做 3 步：1) 点下方「自启动」开启自动记账；2) 点「省电无限制」设为无限制（与系统电池优化是两个独立开关）；3) 保持下方「隐藏最近任务卡片」开启（彻底不进多任务列表，清后台不会误杀）。"
             brand.contains("huawei") || brand.contains("honor") ->
                 "华为/荣耀防清后台必做：1) 开启「隐藏最近任务卡片」；2) 点「开启自启动」→ 关闭自动管理，手动全开「允许自启动、允许关联启动、允许后台活动」。"
             brand.contains("oppo") || brand.contains("oneplus") || brand.contains("realme") ->

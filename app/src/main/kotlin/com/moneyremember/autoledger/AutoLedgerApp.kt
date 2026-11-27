@@ -5,12 +5,20 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.os.Build
 import com.moneyremember.autoledger.capture.CaptureCoordinator
+import com.moneyremember.autoledger.capture.CaptureGuardService
+import com.moneyremember.autoledger.capture.GuardWatchdogJobService
+import com.moneyremember.autoledger.capture.PaymentNotificationListenerService
+import com.moneyremember.autoledger.capture.PermissionGuardHelper
 import com.moneyremember.autoledger.data.db.AppDatabase
 import com.moneyremember.autoledger.data.prefs.AppSettingsStore
 import com.moneyremember.autoledger.data.repository.LedgerRepository
 import com.moneyremember.autoledger.overlay.FloatingConfirmOverlay
 import com.moneyremember.autoledger.update.GitHubUpdateManager
 import com.moneyremember.engine.CaptureEngine
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 class AutoLedgerApp : Application() {
 
@@ -48,6 +56,22 @@ class AutoLedgerApp : Application() {
             overlay = floatingOverlay
         )
         updateManager = GitHubUpdateManager(this)
+
+        // Immediately restore component state, schedule watchdog, and revive notification listener on process boot/restart
+        PaymentNotificationListenerService.ensureComponentEnabled(this)
+        GuardWatchdogJobService.schedule(this)
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            runCatching {
+                val settings = settingsStore.current()
+                if (settings.autoCaptureEnabled) {
+                    if (settings.foregroundGuardEnabled) {
+                        CaptureGuardService.start(this@AutoLedgerApp)
+                    }
+                    PaymentNotificationListenerService.ensureBoundOrRevive(this@AutoLedgerApp, forceToggle = false)
+                    PermissionGuardHelper.tryAutoRestoreAccessibilityIfPermitted(this@AutoLedgerApp)
+                }
+            }
+        }
     }
 
     private fun createNotificationChannels() {

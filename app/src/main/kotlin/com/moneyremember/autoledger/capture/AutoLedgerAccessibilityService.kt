@@ -68,6 +68,9 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
     @Volatile
     private var lastActiveChatPeerAtMillis: Long = 0L
 
+    @Volatile
+    private var lastNotifHealthCheckAtMillis: Long = 0L
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         _isConnected.value = true
@@ -78,7 +81,8 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
             false
         }
         CaptureGuardService.start(applicationContext)
-        PaymentNotificationListenerService.requestRebindSafe(applicationContext)
+        GuardWatchdogJobService.schedule(applicationContext)
+        PaymentNotificationListenerService.ensureBoundOrRevive(applicationContext, forceToggle = false)
     }
 
     override fun onInterrupt() {
@@ -91,6 +95,8 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
         _canTakeScreenshot.value = false
         clearPendingCallbacks()
         kindaOcrHelper.close()
+        CaptureGuardService.scheduleResurrection(applicationContext, delayMs = 1500L)
+        GuardWatchdogJobService.schedule(applicationContext)
         CaptureGuardService.refreshNotification(applicationContext)
         CaptureGuardService.postServiceInterruptedAlert(applicationContext, "无障碍服务")
     }
@@ -102,6 +108,15 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
 
         val rawClass = event.className?.toString().orEmpty()
         val now = System.currentTimeMillis()
+
+        // Piggyback mutual keep-alive: if NotificationListener became zombie while Accessibility is alive,
+        // silently jolt it back online (at most once every 45s, zero overhead)
+        if (!PaymentNotificationListenerService.isConnected.value &&
+            (now - lastNotifHealthCheckAtMillis) >= 45_000L
+        ) {
+            lastNotifHealthCheckAtMillis = now
+            PaymentNotificationListenerService.ensureBoundOrRevive(applicationContext, forceToggle = false)
+        }
 
         // Track actual Activity class name whenever a new Activity window opens
         if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && isLikelyActivityClass(rawClass)) {

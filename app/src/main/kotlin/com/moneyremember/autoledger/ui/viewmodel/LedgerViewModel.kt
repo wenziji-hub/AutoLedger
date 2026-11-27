@@ -5,8 +5,10 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.moneyremember.autoledger.AutoLedgerApp
+import com.moneyremember.autoledger.capture.AutoLedgerAccessibilityService
 import com.moneyremember.autoledger.capture.CaptureGuardService
 import com.moneyremember.autoledger.capture.CaptureHealthStatus
+import com.moneyremember.autoledger.capture.PaymentNotificationListenerService
 import com.moneyremember.autoledger.capture.PermissionGuardHelper
 import com.moneyremember.autoledger.capture.SimulationScenario
 import com.moneyremember.autoledger.data.db.AccountEntity
@@ -26,6 +28,7 @@ import com.moneyremember.engine.update.RemoteReleaseInfo
 import com.moneyremember.engine.update.UpdateReleaseParser
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -76,8 +79,15 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery
 
-    private val _healthStatus = MutableStateFlow(PermissionGuardHelper.checkHealth(application))
-    val healthStatus: StateFlow<CaptureHealthStatus> = _healthStatus
+    private val _healthRefreshTick = MutableStateFlow(0L)
+    val healthStatus: StateFlow<CaptureHealthStatus> = combine(
+        _healthRefreshTick,
+        AutoLedgerAccessibilityService.isConnected,
+        AutoLedgerAccessibilityService.canTakeScreenshot,
+        PaymentNotificationListenerService.isConnected
+    ) { _, _, _, _ ->
+        PermissionGuardHelper.checkHealth(application)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), PermissionGuardHelper.checkHealth(application))
 
     private val _statusBanner = MutableStateFlow<String?>(null)
     val statusBanner: StateFlow<String?> = _statusBanner
@@ -154,7 +164,25 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     fun refreshHealthStatus() {
-        _healthStatus.value = PermissionGuardHelper.checkHealth(getApplication())
+        _healthRefreshTick.value += 1L
+    }
+
+    fun reviveNotificationListenerNow() {
+        val started = PaymentNotificationListenerService.ensureBoundOrRevive(app, forceToggle = true)
+        if (!started) {
+            _statusBanner.value = "请先在系统设置中勾选开启「自动记账」通知使用权"
+            return
+        }
+        _statusBanner.value = "正在强制自愈重连通知使用权..."
+        viewModelScope.launch {
+            delay(950L)
+            _healthRefreshTick.value += 1L
+            if (PaymentNotificationListenerService.isConnected.value) {
+                _statusBanner.value = "通知使用权已自动恢复连接"
+            } else {
+                _statusBanner.value = "系统仍未响应，可点击下方按钮去系统设置手动关闭再重开一次"
+            }
+        }
     }
 
     fun previousMonth() {
