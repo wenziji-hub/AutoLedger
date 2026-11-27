@@ -1,0 +1,67 @@
+package com.moneyremember.autoledger.data.db
+
+import android.content.Context
+import androidx.room.Database
+import androidx.room.Room
+import androidx.room.RoomDatabase
+import androidx.sqlite.db.SupportSQLiteDatabase
+import com.moneyremember.engine.model.PaymentPlatform
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+
+@Database(
+    entities = [
+        TransactionEntity::class,
+        AccountEntity::class,
+        CategoryRuleEntity::class,
+        RawCaptureLogEntity::class
+    ],
+    version = 1,
+    exportSchema = false
+)
+abstract class AppDatabase : RoomDatabase() {
+
+    abstract fun transactionDao(): TransactionDao
+    abstract fun accountDao(): AccountDao
+    abstract fun categoryRuleDao(): CategoryRuleDao
+    abstract fun rawCaptureLogDao(): RawCaptureLogDao
+
+    companion object {
+        @Volatile
+        private var INSTANCE: AppDatabase? = null
+
+        fun getInstance(context: Context): AppDatabase {
+            return INSTANCE ?: synchronized(this) {
+                INSTANCE ?: buildDatabase(context.applicationContext).also { INSTANCE = it }
+            }
+        }
+
+        private fun buildDatabase(context: Context): AppDatabase {
+            return Room.databaseBuilder(context, AppDatabase::class.java, "auto_ledger.db")
+                .addCallback(object : Callback() {
+                    override fun onCreate(db: SupportSQLiteDatabase) {
+                        super.onCreate(db)
+                        CoroutineScope(Dispatchers.IO).launch {
+                            seedDefaultAccounts(getInstance(context).accountDao())
+                        }
+                    }
+                })
+                .build()
+        }
+
+        suspend fun seedDefaultAccounts(accountDao: AccountDao) {
+            val defaults = listOf(
+                AccountEntity(name = "微信零钱", platform = PaymentPlatform.WECHAT.name),
+                AccountEntity(name = "微信零钱通", platform = PaymentPlatform.WECHAT.name),
+                AccountEntity(name = "支付宝余额", platform = PaymentPlatform.ALIPAY.name),
+                AccountEntity(name = "余额宝", platform = PaymentPlatform.ALIPAY.name),
+                AccountEntity(name = "支付宝花呗", platform = PaymentPlatform.ALIPAY.name, isCredit = true),
+                AccountEntity(name = "银行储蓄卡", platform = PaymentPlatform.BANK_CARD.name),
+                AccountEntity(name = "信用卡", platform = PaymentPlatform.BANK_CARD.name, isCredit = true),
+                AccountEntity(name = "现金", platform = PaymentPlatform.OTHER.name)
+            )
+            defaults.forEach { accountDao.insertIgnore(it) }
+        }
+    }
+}

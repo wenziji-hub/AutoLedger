@@ -1,0 +1,125 @@
+name: Release Android APK
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: 'Version name (e.g. 1.2.0)'
+        required: true
+        default: '1.2.0'
+      version_code:
+        description: 'Monotonic integer versionCode (must be greater than previous)'
+        required: true
+        default: '3'
+      changelog:
+        description: 'Release notes shown in the app updater'
+        required: false
+        default: '优化微信/支付宝识别规则与界面体验'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Set up Gradle 9.3.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.3.1'
+
+      - name: Install Android SDK Platform 37
+        run: |
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
+          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-37.0" "build-tools;36.0.0"
+
+      - name: Decode permanent release keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          mkdir -p signing
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > signing/autoledger-release.jks
+
+      - name: Resolve version metadata
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            VNAME="${{ github.event.inputs.version_name }}"
+            VCODE="${{ github.event.inputs.version_code }}"
+            TAG="v${VNAME#v}"
+            NOTES="${{ github.event.inputs.changelog }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+            VNAME="${TAG#v}"
+            VCODE="${{ github.run_number }}"
+            if [ "$VCODE" -lt 3 ]; then VCODE=$((VCODE + 2)); fi
+            NOTES="AutoLedger ${TAG} 自动构建版本"
+          fi
+          echo "tag=$TAG" >> $GITHUB_OUTPUT
+          echo "version_name=$VNAME" >> $GITHUB_OUTPUT
+          echo "version_code=$VCODE" >> $GITHUB_OUTPUT
+          echo "notes=$NOTES" >> $GITHUB_OUTPUT
+
+      - name: Run core-engine unit tests
+        run: gradle :core-engine:test
+
+      - name: Build signed Release APK
+        env:
+          KEYSTORE_FILE: signing/autoledger-release.jks
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          gradle :app:assembleRelease \
+            -PversionCode=${{ steps.meta.outputs.version_code }} \
+            -PversionName=${{ steps.meta.outputs.version_name }}
+
+      - name: Prepare APK and version.json manifest
+        run: |
+          APK_NAME="AutoLedger-${{ steps.meta.outputs.tag }}-release.apk"
+          cp app/build/outputs/apk/release/app-release.apk "$APK_NAME"
+          SHA=$(sha256sum "$APK_NAME" | awk '{print $1}')
+          SIZE=$(stat -c%s "$APK_NAME")
+          REPO="${{ github.repository }}"
+          TAG="${{ steps.meta.outputs.tag }}"
+          cat <<EOF > version.json
+          {
+            "versionCode": ${{ steps.meta.outputs.version_code }},
+            "versionName": "${{ steps.meta.outputs.version_name }}",
+            "tagName": "${TAG}",
+            "apkFileName": "${APK_NAME}",
+            "apkUrl": "https://github.com/${REPO}/releases/download/${TAG}/${APK_NAME}",
+            "apkSizeBytes": ${SIZE},
+            "sha256": "${SHA}",
+            "changelog": "${{ steps.meta.outputs.notes }}",
+            "publishedAt": "$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          }
+          EOF
+          echo "APK_NAME=$APK_NAME" >> $GITHUB_ENV
+          echo "APK_SHA=$SHA" >> $GITHUB_ENV
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: AutoLedger ${{ steps.meta.outputs.tag }}
+          body: |
+            ${{ steps.meta.outputs.notes }}
+
+            <!-- versionCode: ${{ steps.meta.outputs.version_code }} -->
+            sha256: ${{ env.APK_SHA }}
+          files: |
+            ${{ env.APK_NAME }}
+            version.json

@@ -1,0 +1,203 @@
+package com.moneyremember.engine.dedup
+
+import com.moneyremember.engine.model.CaptureSource
+import com.moneyremember.engine.model.DeduplicationDecision
+import com.moneyremember.engine.model.ExistingRecordSnapshot
+import com.moneyremember.engine.model.ParsedTransaction
+import com.moneyremember.engine.model.PaymentPlatform
+import com.moneyremember.engine.model.TransactionType
+import kotlin.math.abs
+
+object TransactionDeduplicator {
+
+    const val LIVE_WINDOW_MILLIS = 90_000L
+    const val BILL_RECONCILE_WINDOW_MILLIS = 300_000L
+
+    private val genericMerchants = setOf(
+        "微信支付", "微信收款", "微信支付(财付通)", "微信转账", "微信退款",
+        "支付宝", "支付宝付款", "支付宝支付", "支付宝收款", "支付宝快捷支付", "支付宝退款",
+        "银联/云闪付", "云闪付", "美团支付", "京东支付"
+    )
+
+    private val genericAccounts = setOf(
+        "微信支付", "支付宝", "其他", "银行卡", "默认账户"
+    )
+
+    fun evaluate(
+        candidate: ParsedTransaction,
+        existingRecords: List<ExistingRecordSnapshot>,
+        windowMillis: Long = LIVE_WINDOW_MILLIS
+    ): DeduplicationDecision {
+        // 1. Exact tradeNo match takes absolute priority
+        val candidateTradeNo = candidate.tradeNo?.trim()?.takeIf { it.isNotBlank() }
+        if (candidateTradeNo != null) {
+            val exactTradeMatch = existingRecords.firstOrNull {
+                !it.tradeNo.isNullOrBlank() && it.tradeNo.trim() == candidateTradeNo
+            }
+            if (exactTradeMatch != null) {
+                return buildMergeOrIgnore(exactTradeMatch, candidate, "交易单号完全一致($candidateTradeNo)")
+            }
+        }
+
+        // 2. Time-window + exact-amount + compatible-channel matching
+        val bestMatch = existingRecords
+            .filter { existing -> isDuplicateCandidate(existing, candidate, windowMillis) }
+            .minByOrNull { abs(it.occurredAtMillis - candidate.occurredAtMillis) }
+
+        if (bestMatch != null) {
+            val deltaSec = abs(bestMatch.occurredAtMillis - candidate.occurredAtMillis) / 1000
+            return buildMergeOrIgnore(
+                bestMatch,
+                candidate,
+                "同金额同方向跨源命中(时间差${deltaSec}s)"
+            )
+        }
+
+        return DeduplicationDecision.InsertNew(candidate)
+    }
+
+    private fun isDuplicateCandidate(
+        existing: ExistingRecordSnapshot,
+        candidate: ParsedTransaction,
+        windowMillis: Long
+    ): Boolean {
+        // Exact integer cent equality
+        if (existing.amountCents != candidate.amountCents) return false
+
+        // Compatible transaction type (Bank SMS may report a WeChat/Alipay refund as INCOME)
+        if (!areTypesCompatible(existing.type, candidate.type)) return false
+
+        // Both have distinct explicit trade numbers => definitely two separate orders
+        if (!existing.tradeNo.isNullOrBlank() &&
+            !candidate.tradeNo.isNullOrBlank() &&
+            existing.tradeNo.trim() != candidate.tradeNo.trim()
+        ) {
+            return false
+        }
+
+        val timeDelta = abs(existing.occurredAtMillis - candidate.occurredAtMillis)
+        if (timeDelta > windowMillis) return false
+
+        // Same Accessibility/OCR screen re-firing while user stays on the "支付成功"/"已收款" screen
+        val isScreenSource = candidate.captureSource == CaptureSource.ACCESSIBILITY ||
+            candidate.captureSource == CaptureSource.OCR
+        val existingHasScreenSource = CaptureSource.ACCESSIBILITY in existing.sources ||
+            CaptureSource.OCR in existing.sources
+        if (isScreenSource && existingHasScreenSource) {
+            if (timeDelta <= 25_000L && isSameOrGenericMerchant(existing.merchant, candidate.merchant)) {
+                return true
+            }
+        }
+
+        // Different sources firing for the same payment (e.g. WeChat Accessibility + WeChat Notification + Bank SMS)
+        val isCrossSource = candidate.captureSource !in existing.sources
+        if (isCrossSource) {
+            return arePlatformsCompatible(existing, candidate)
+        }
+
+        // Same source within tight 15s window & identical merchant & platform => likely duplicate notification resend
+        if (timeDelta <= 15_000L &&
+            existing.platform == candidate.platform &&
+            isSameOrGenericMerchant(existing.merchant, candidate.merchant)
+        ) {
+            return true
+        }
+
+        return false
+    }
+
+    private fun areTypesCompatible(a: TransactionType, b: TransactionType): Boolean {
+        if (a == b) return true
+        val pair = setOf(a, b)
+        return pair == setOf(TransactionType.REFUND, TransactionType.INCOME)
+    }
+
+    private fun arePlatformsCompatible(existing: ExistingRecordSnapshot, candidate: ParsedTransaction): Boolean {
+        if (existing.platform == candidate.platform) return true
+
+        // Bank card SMS/notification often matches a WeChat/Alipay/UnionPay/Meituan/JD payment
+        val hasBankSide = existing.platform == PaymentPlatform.BANK_CARD ||
+            candidate.platform == PaymentPlatform.BANK_CARD ||
+            CaptureSource.BANK_SMS in existing.sources ||
+            candidate.captureSource == CaptureSource.BANK_SMS
+
+        if (hasBankSide) {
+            // If both specify card tails and they disagree, they are different cards => not duplicates!
+            if (!existing.cardTail.isNullOrBlank() &&
+                !candidate.cardTail.isNullOrBlank() &&
+                existing.cardTail != candidate.cardTail
+            ) {
+                return false
+            }
+            return true
+        }
+
+        return false
+    }
+
+    private fun isSameOrGenericMerchant(m1: String, m2: String): Boolean {
+        if (m1.equals(m2, ignoreCase = true)) return true
+        if (m1 in genericMerchants || m2 in genericMerchants) return true
+        return m1.contains(m2) || m2.contains(m1)
+    }
+
+    private fun buildMergeOrIgnore(
+        existing: ExistingRecordSnapshot,
+        candidate: ParsedTransaction,
+        reason: String
+    ): DeduplicationDecision {
+        val mergedMerchant = chooseBetterMerchant(existing.merchant, candidate.merchant)
+        val mergedAccount = chooseBetterAccount(existing.accountHint, candidate.accountHint)
+        val mergedTradeNo = existing.tradeNo?.takeIf { it.isNotBlank() } ?: candidate.tradeNo?.takeIf { it.isNotBlank() }
+        val mergedCardTail = existing.cardTail?.takeIf { it.isNotBlank() } ?: candidate.cardTail?.takeIf { it.isNotBlank() }
+        val mergedBalance = existing.balanceAfterCents ?: candidate.balanceAfterCents
+        val addsNewSource = candidate.captureSource !in existing.sources
+
+        val hasEnrichment = mergedMerchant != existing.merchant ||
+            mergedAccount != existing.accountHint ||
+            mergedTradeNo != existing.tradeNo ||
+            mergedCardTail != existing.cardTail ||
+            mergedBalance != existing.balanceAfterCents ||
+            addsNewSource
+
+        return if (hasEnrichment) {
+            DeduplicationDecision.MergeWithExisting(
+                existingId = existing.id,
+                mergedMerchant = mergedMerchant,
+                mergedAccountHint = mergedAccount,
+                mergedTradeNo = mergedTradeNo,
+                mergedCardTail = mergedCardTail,
+                mergedBalanceAfterCents = mergedBalance,
+                addedSource = candidate.captureSource,
+                reason = reason
+            )
+        } else {
+            DeduplicationDecision.IgnoreDuplicate(existingId = existing.id, reason = reason)
+        }
+    }
+
+    private fun chooseBetterMerchant(existing: String, incoming: String): String {
+        val existingGeneric = existing in genericMerchants || existing.endsWith("消费") || existing.endsWith("入账")
+        val incomingGeneric = incoming in genericMerchants || incoming.endsWith("消费") || incoming.endsWith("入账")
+        return when {
+            existingGeneric && !incomingGeneric -> incoming
+            !existingGeneric && incomingGeneric -> existing
+            incoming.length > existing.length && existingGeneric -> incoming
+            else -> existing
+        }
+    }
+
+    private fun chooseBetterAccount(existing: String, incoming: String): String {
+        val existingHasCardTail = existing.contains(Regex("""\d{4}"""))
+        val incomingHasCardTail = incoming.contains(Regex("""\d{4}"""))
+        if (!existingHasCardTail && incomingHasCardTail) return incoming
+        if (existingHasCardTail && !incomingHasCardTail) return existing
+
+        val existingGeneric = existing in genericAccounts
+        val incomingGeneric = incoming in genericAccounts
+        return when {
+            existingGeneric && !incomingGeneric -> incoming
+            else -> existing
+        }
+    }
+}

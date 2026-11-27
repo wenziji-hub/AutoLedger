@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">自动记账</string>
+    <string name="accessibility_service_label">自动记账 · 支付页面识别服务</string>
+    <string name="accessibility_service_description">仅监听微信、支付宝、云闪付等支付完成页面，用于全自动识别消费与收款金额，所有数据 100% 仅保存在本地设备，不上传任何网络服务器。</string>
+    <string name="notification_listener_label">自动记账 · 动账通知监听服务</string>
+</resources>
