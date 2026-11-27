@@ -512,10 +512,19 @@ fun GuardCenterScreen(
 
                     SettingToggleRow(
                         title = "微信加密支付页精准兜底（扫码/付款码零钱必开）",
-                        subtitle = "仅在微信支付结果页无障碍节点为空时启用，自动裁剪顶部灵动岛，绝不扫描聊天窗",
+                        subtitle = if (health.needsAccessibilityReenableForScreenshot) {
+                            "升级后需在系统无障碍中关闭再重开一次本服务，以激活加密页精准截屏兜底"
+                        } else {
+                            "仅在微信支付结果页无障碍节点为空时启用，自动裁剪顶部灵动岛，绝不扫描聊天窗"
+                        },
                         checked = settings.kindaFallbackOcrEnabled,
                         onCheckedChange = { viewModel.toggleKindaFallbackOcr(it) }
                     )
+                    if (settings.kindaFallbackOcrEnabled && health.needsAccessibilityReenableForScreenshot) {
+                        TextButton(onClick = { PermissionGuardHelper.openAccessibilitySettings(context) }) {
+                            Text("去重开无障碍服务以激活加密页兜底 →", color = WarningAmber, fontWeight = FontWeight.Medium)
+                        }
+                    }
                     SettingToggleRow(
                         title = "银行短信兜底捕获",
                         subtitle = "与微信/支付宝跨源自动去重合并，并实时同步银行卡余额",

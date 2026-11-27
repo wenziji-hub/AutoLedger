@@ -9,6 +9,8 @@ import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
+import com.moneyremember.engine.parser.OcrReadingOrderSorter
+import com.moneyremember.engine.parser.OcrTextBox
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -110,17 +112,21 @@ class WeChatKindaOcrHelper {
                             getOrCreateRecognizer().process(image)
                                 .addOnSuccessListener(workerExecutor) { visionText ->
                                     try {
-                                        val sortedLines = visionText.textBlocks
+                                        val boxes = visionText.textBlocks
                                             .flatMap { it.lines }
-                                            .sortedWith(
-                                                compareBy<com.google.mlkit.vision.text.Text.Line> {
-                                                    (it.boundingBox?.top ?: 0) / 28
-                                                }.thenBy {
-                                                    it.boundingBox?.left ?: 0
-                                                }
-                                            )
-                                            .map { it.text.trim() }
-                                            .filter { it.isNotEmpty() }
+                                            .mapNotNull { line ->
+                                                val txt = line.text.trim()
+                                                if (txt.isEmpty()) return@mapNotNull null
+                                                val rect = line.boundingBox
+                                                OcrTextBox(
+                                                    text = txt,
+                                                    left = rect?.left ?: 0,
+                                                    top = rect?.top ?: 0,
+                                                    right = rect?.right ?: 0,
+                                                    bottom = rect?.bottom ?: ((rect?.top ?: 0) + 32)
+                                                )
+                                            }
+                                        val sortedLines = OcrReadingOrderSorter.sortToLines(boxes)
                                         onResult(sortedLines)
                                     } finally {
                                         runCatching { finalBitmap.recycle() }

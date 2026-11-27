@@ -32,6 +32,9 @@ data class WalletDetailSyncBatch(
 object WeChatWalletDetailParser {
 
     private val signedAmountRegex = Regex("""^([+-])\s*[¥￥]?\s*(\d{1,9}(?:,\d{3})*(?:\.\d{1,2})?)\s*元?$""")
+    private val inlineTitleAndSignedAmountRegex = Regex("""^(.+?)\s+([+-−–—]\s*[¥￥]?\s*[\d,Oo]+(?:\.[\dOo]{1,2})?\s*元?)$""")
+    private val inlineTimeAndBalanceRegex = Regex("""^(.+?)\s+((?:余额|剩余|零钱余额)\s*[:：]?\s*[¥￥]?\s*[\d,Oo]+(?:\.[\dOo]{1,2})?\s*元?)$""")
+    private val unicodeLeadingMinusRegex = Regex("""^[−–—](\s*[¥￥]?\s*[\d,Oo])""")
     private val balanceTokenRegex = Regex("""^(?:余额|剩余|零钱余额)\s*[:：]?\s*[¥￥]?\s*(\d{1,9}(?:,\d{3})*(?:\.\d{1,2})?)\s*元?$""")
     private val explicitWalletBalanceTokenRegex = Regex("""^(?:余额|零钱余额)\s*[:：]?\s*([¥￥]?\s*\d{1,9}(?:,\d{3})*(?:\.\d{1,2})?\s*元?)$""")
     private val ocrBalanceWithORegex = Regex("""^((?:余额|剩余|零钱余额)\s*[:：]?\s*[¥￥]?\s*)([\d,Oo]+\.[\dOo]{1,2})(\s*元?)$""")
@@ -58,12 +61,14 @@ object WeChatWalletDetailParser {
 
     fun parse(
         event: RawAccessibilityEvent,
-        zoneId: ZoneId = ZoneId.systemDefault()
+        zoneId: ZoneId = ZoneId.systemDefault(),
+        captureSource: CaptureSource = CaptureSource.ACCESSIBILITY
     ): WalletDetailSyncBatch? {
         if (event.packageName != AccessibilityScreenParser.PACKAGE_WECHAT) return null
 
         val rawTokens = event.screenTexts
             .flatMap { it.replace('\u00A0', ' ').split(rawTokensSplitHelperRegex) }
+            .flatMap { splitMergedDetailLine(it) }
             .map { normalizeDetailToken(it) }
             .filter { it.isNotEmpty() }
         if (rawTokens.size < 4) return null
@@ -82,6 +87,7 @@ object WeChatWalletDetailParser {
         val parsedRows = mutableListOf<ParsedTransaction>()
         var latestBalanceCents: Long? = null
         var rowsWithExplicitBalance = 0
+        val usedIndices = HashSet<Int>()
 
         var i = 0
         while (i < tokens.size) {
@@ -98,13 +104,28 @@ object WeChatWalletDetailParser {
                 continue
             }
 
-            // Look in nearby window [i-2 .. i+3] for title, timestamp, and post-transaction balance
-            val title = findTitleNear(tokens, i, event.timestampMillis, zoneId)
-            val rowTimestamp = findTimestampNear(tokens, i, event.timestampMillis, zoneId)
-            val rowBalance = findBalanceNear(tokens, i, requireExplicitWalletBalance = !hasExplicitHeader)
+            // Look in nearby window [i-3 .. i+3] for title, timestamp, and post-transaction balance,
+            // never stealing tokens already claimed by a prior row!
+            val titleMatch = findTitleNear(tokens, i, event.timestampMillis, zoneId, usedIndices)
+            val timeMatch = findTimestampNear(tokens, i, event.timestampMillis, zoneId, usedIndices)
+            val balanceMatch = findBalanceNear(
+                tokens = tokens,
+                amountIdx = i,
+                requireExplicitWalletBalance = !hasExplicitHeader,
+                usedIndices = usedIndices
+            )
 
             // Require an actual timestamp in the row so we never mis-parse summary headers!
-            if (rowTimestamp != null) {
+            if (timeMatch != null) {
+                val title = titleMatch?.second ?: "微信零钱变动"
+                val rowTimestamp = timeMatch.second
+                val rowBalance = balanceMatch?.second
+
+                usedIndices.add(i)
+                titleMatch?.first?.let { usedIndices.add(it) }
+                usedIndices.add(timeMatch.first)
+                balanceMatch?.first?.let { usedIndices.add(it) }
+
                 if (rowBalance != null) {
                     rowsWithExplicitBalance++
                 }
@@ -121,7 +142,7 @@ object WeChatWalletDetailParser {
                         amountCents = amountCents,
                         type = txType,
                         platform = PaymentPlatform.WECHAT,
-                        captureSource = CaptureSource.ACCESSIBILITY,
+                        captureSource = captureSource,
                         merchant = merchant,
                         accountHint = accountName,
                         note = note,
@@ -147,8 +168,32 @@ object WeChatWalletDetailParser {
         )
     }
 
+    private fun splitMergedDetailLine(raw: String): List<String> {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        // ML Kit OCR can occasionally merge a row's left & right columns into one horizontal line:
+        // e.g. "11月27日 18:10 余额 180.50" or "扫二维码付款-给美宜佳 -12.50"
+        inlineTimeAndBalanceRegex.matchEntire(trimmed)?.let { m ->
+            val left = m.groupValues[1].trim()
+            val right = m.groupValues[2].trim()
+            if (left.isNotEmpty() && right.isNotEmpty()) {
+                return listOf(left, right)
+            }
+        }
+        inlineTitleAndSignedAmountRegex.matchEntire(trimmed)?.let { m ->
+            val left = m.groupValues[1].trim()
+            val right = m.groupValues[2].trim()
+            // Never split a summary header like "支出 ¥100.00" or date strings
+            if (left.isNotEmpty() && right.isNotEmpty() && !left.startsWith("支出") && !left.startsWith("收入")) {
+                return listOf(left, right)
+            }
+        }
+        return listOf(trimmed)
+    }
+
     private fun normalizeDetailToken(raw: String): String {
-        var s = AccessibilityScreenParser.normalizeOcrTextNoise(raw)
+        val unifiedMinus = unicodeLeadingMinusRegex.replace(raw.trim()) { "-${it.groupValues[1]}" }
+        var s = AccessibilityScreenParser.normalizeOcrTextNoise(unifiedMinus)
         ocrBalanceWithORegex.matchEntire(s)?.let { m ->
             val num = m.groupValues[2]
             if (num.any { it.isDigit() } && (num.contains('O') || num.contains('o'))) {
@@ -208,12 +253,13 @@ object WeChatWalletDetailParser {
         tokens: List<String>,
         amountIdx: Int,
         referenceMillis: Long,
-        zoneId: ZoneId
-    ): String {
-        val backwardMin = findRowBoundaryBackward(tokens, amountIdx, maxSteps = 3)
-        val forwardMax = findRowBoundaryForward(tokens, amountIdx, maxSteps = 1)
+        zoneId: ZoneId,
+        usedIndices: Set<Int>
+    ): Pair<Int, String>? {
+        val backwardMin = findRowBoundaryBackward(tokens, amountIdx, maxSteps = 3, usedIndices = usedIndices)
+        val forwardMax = findRowBoundaryForward(tokens, amountIdx, maxSteps = 1, usedIndices = usedIndices)
         val candidates = listOf(amountIdx - 1, amountIdx - 2, amountIdx - 3, amountIdx + 1)
-            .filter { it in backwardMin..forwardMax }
+            .filter { it in backwardMin..forwardMax && it !in usedIndices }
         for (idx in candidates) {
             val t = tokens.getOrNull(idx)?.trim() ?: continue
             if (t.isEmpty() || t in rowNoiseTokens) continue
@@ -221,26 +267,27 @@ object WeChatWalletDetailParser {
             if (parseRowTimestamp(t, referenceMillis, zoneId) != null) continue
             if (t.matches(Regex("""^\d{4}年\d{1,2}月$"""))) continue
             if (t.startsWith("支出") || t.startsWith("收入")) continue
-            return t
+            return Pair(idx, t)
         }
-        return "微信零钱变动"
+        return null
     }
 
     private fun findTimestampNear(
         tokens: List<String>,
         amountIdx: Int,
         referenceMillis: Long,
-        zoneId: ZoneId
-    ): Long? {
+        zoneId: ZoneId,
+        usedIndices: Set<Int>
+    ): Pair<Int, Long>? {
         // Check distance-1 neighbors first (handles both [Title, Amount, Time] and [Title, Time, Amount]),
-        // and NEVER cross another row's signed amount token!
-        val forwardMax = findRowBoundaryForward(tokens, amountIdx, maxSteps = 3)
-        val backwardMin = findRowBoundaryBackward(tokens, amountIdx, maxSteps = 2)
+        // and NEVER cross another row's signed amount or already-consumed tokens!
+        val forwardMax = findRowBoundaryForward(tokens, amountIdx, maxSteps = 3, usedIndices = usedIndices)
+        val backwardMin = findRowBoundaryBackward(tokens, amountIdx, maxSteps = 2, usedIndices = usedIndices)
         val searchOrder = listOf(amountIdx + 1, amountIdx - 1, amountIdx + 2, amountIdx - 2, amountIdx + 3)
-            .filter { it in backwardMin..forwardMax }
+            .filter { it in backwardMin..forwardMax && it !in usedIndices }
         for (idx in searchOrder) {
             val t = tokens.getOrNull(idx) ?: continue
-            parseRowTimestamp(t, referenceMillis, zoneId)?.let { return it }
+            parseRowTimestamp(t, referenceMillis, zoneId)?.let { return Pair(idx, it) }
         }
         return null
     }
@@ -248,42 +295,53 @@ object WeChatWalletDetailParser {
     private fun findBalanceNear(
         tokens: List<String>,
         amountIdx: Int,
-        requireExplicitWalletBalance: Boolean = false
-    ): Long? {
-        val forwardMax = findRowBoundaryForward(tokens, amountIdx, maxSteps = 3)
-        val backwardMin = findRowBoundaryBackward(tokens, amountIdx, maxSteps = 1)
+        requireExplicitWalletBalance: Boolean = false,
+        usedIndices: Set<Int> = emptySet()
+    ): Pair<Int, Long>? {
+        val forwardMax = findRowBoundaryForward(tokens, amountIdx, maxSteps = 3, usedIndices = usedIndices)
+        val backwardMin = findRowBoundaryBackward(tokens, amountIdx, maxSteps = 1, usedIndices = usedIndices)
         val searchOrder = listOf(amountIdx + 2, amountIdx + 1, amountIdx + 3, amountIdx - 1)
-            .filter { it in backwardMin..forwardMax }
+            .filter { it in backwardMin..forwardMax && it !in usedIndices }
         for (idx in searchOrder) {
             val t = tokens.getOrNull(idx) ?: continue
             if (requireExplicitWalletBalance) {
                 explicitWalletBalanceTokenRegex.matchEntire(t)?.let { m ->
-                    WeChatBalanceParser.parseBalanceAllowZeroCents(m.groupValues[1])?.let { return it }
+                    WeChatBalanceParser.parseBalanceAllowZeroCents(m.groupValues[1])?.let { return Pair(idx, it) }
                 }
             } else {
                 balanceTokenRegex.matchEntire(t)?.let { m ->
-                    return WeChatBalanceParser.parseBalanceAllowZeroCents("¥${m.groupValues[1]}")
+                    WeChatBalanceParser.parseBalanceAllowZeroCents("¥${m.groupValues[1]}")?.let { return Pair(idx, it) }
                 }
             }
         }
         return null
     }
 
-    private fun findRowBoundaryForward(tokens: List<String>, amountIdx: Int, maxSteps: Int): Int {
+    private fun findRowBoundaryForward(
+        tokens: List<String>,
+        amountIdx: Int,
+        maxSteps: Int,
+        usedIndices: Set<Int>
+    ): Int {
         var bound = amountIdx
         val limit = minOf(tokens.lastIndex, amountIdx + maxSteps)
         for (idx in (amountIdx + 1)..limit) {
-            if (signedAmountRegex.matches(tokens[idx])) break
+            if (idx in usedIndices || signedAmountRegex.matches(tokens[idx])) break
             bound = idx
         }
         return bound
     }
 
-    private fun findRowBoundaryBackward(tokens: List<String>, amountIdx: Int, maxSteps: Int): Int {
+    private fun findRowBoundaryBackward(
+        tokens: List<String>,
+        amountIdx: Int,
+        maxSteps: Int,
+        usedIndices: Set<Int>
+    ): Int {
         var bound = amountIdx
         val limit = maxOf(0, amountIdx - maxSteps)
         for (idx in (amountIdx - 1) downTo limit) {
-            if (signedAmountRegex.matches(tokens[idx])) break
+            if (idx in usedIndices || signedAmountRegex.matches(tokens[idx])) break
             bound = idx
         }
         return bound

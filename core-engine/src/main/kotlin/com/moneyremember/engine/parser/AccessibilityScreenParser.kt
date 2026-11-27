@@ -52,7 +52,13 @@ object AccessibilityScreenParser {
         "你已收款，资金已存入零钱", "资金已存入零钱", "收款到账通知", "收款到账", "微信收款助手",
         "二维码收款", "个人收钱", "保存收款码", "设置金额", "收款记录", "记账本",
         "扫一扫向我付钱", "无需加好友，扫二维码向我付钱", "微信收款", "收款小账本",
-        "已送达", "淘", "账单详情青", "转账", "微信转账", "已退还", "已被退还", "已退回零钱"
+        "已送达", "淘", "账单详情青", "转账", "微信转账", "已退还", "已被退还", "已退回零钱",
+        "转账说明", "退还说明", "退还原因", "退款说明", "退款原因", "退回方式", "收款方式",
+        "常见问题", "联系客服", "查看转账记录", "零钱明细", "重发转账消息",
+        "待对方确认收款", "待朋友确认收款", "待对方收款", "已退回原支付方式",
+        "资金已退回零钱", "资金已退回原支付方式", "已退回你的零钱", "转入零钱通",
+        "转入零钱通，享收益", "收款方备注", "付款方备注", "申请退还", "联系对方", "投诉",
+        "由对方发起", "账单明细", "收支明细"
     )
 
     private val namedRecipientAcceptedRegex = Regex("""^([^\s:：,，|]{1,20}?)(?:已收钱|已收款)$""")
@@ -400,7 +406,7 @@ object AccessibilityScreenParser {
                 it.contains("向你付款") ||
                 it == "收款成功" ||
                 ((it == "已收款" || it == "已收钱") && (hasStoredToWallet || isQrCollectScreen)) ||
-                (isQrCollectScreen && (it == "已付款" || it.startsWith("已付款"))) ||
+                (isQrCollectScreen && it.contains("已付款")) ||
                 (it == "收款时间" && hasStoredToWallet)
         }
         val isBillDetail = tokens.any { it == "微信支付凭证" || it == "账单详情" || it == "当前状态" }
@@ -737,9 +743,9 @@ object AccessibilityScreenParser {
         keys: List<String>,
         skipUiNoise: Boolean = true
     ): String? {
-        for (i in tokens.indices) {
-            val token = tokens[i].trim()
-            for (key in keys) {
+        for (key in keys) {
+            for (i in tokens.indices) {
+                val token = tokens[i].trim()
                 if (token == key || token == "$key:" || token == "$key：") {
                     val next = tokens.getOrNull(i + 1)?.trim()
                     if (!next.isNullOrBlank() && (!skipUiNoise || next !in uiNoiseTokens)) {
@@ -747,7 +753,14 @@ object AccessibilityScreenParser {
                     }
                 } else if (token.startsWith("$key:") || token.startsWith("$key：")) {
                     val inlineVal = token.substringAfter(":").substringAfter("：").trim()
-                    if (inlineVal.isNotBlank()) return inlineVal
+                    if (inlineVal.isNotBlank() && (!skipUiNoise || inlineVal !in uiNoiseTokens)) {
+                        return inlineVal
+                    }
+                } else if (token.startsWith("$key ")) {
+                    val inlineVal = token.removePrefix(key).trim()
+                    if (inlineVal.isNotBlank() && (!skipUiNoise || inlineVal !in uiNoiseTokens)) {
+                        return inlineVal
+                    }
                 }
             }
         }
@@ -770,9 +783,23 @@ object AccessibilityScreenParser {
                 val c = cleanMerchantName(m.groupValues[1])
                 if (c.isNotBlank() && c !in uiNoiseTokens) return c
             }
+            Regex("""^([^\s:：,，]{1,20}?)\s*已付款(?:\s|[¥￥\d]|$)""").find(token)?.let { m ->
+                val c = cleanMerchantName(m.groupValues[1])
+                if (c.isNotBlank() && c !in uiNoiseTokens && c !in setOf("对方", "顾客", "你", "我")) return c
+            }
         }
 
-        val candidate = tokens.firstOrNull { token ->
+        val remarkValueLabels = setOf(
+            "转账说明", "转账说明:", "转账说明：",
+            "退还说明", "退还说明:", "退还说明：",
+            "退还原因", "退还原因:", "退还原因：",
+            "退款说明", "退款说明:", "退款说明：",
+            "退款原因", "退款原因:", "退款原因："
+        )
+        val candidate = tokens.indices.firstOrNull { idx ->
+            val prev = tokens.getOrNull(idx - 1)?.trim().orEmpty()
+            if (prev in remarkValueLabels) return@firstOrNull false
+            val token = tokens[idx]
             token.length in 2..28 &&
                 token !in uiNoiseTokens &&
                 AmountExtractor.extractStandaloneAmountCents(token) == null &&
@@ -800,8 +827,27 @@ object AccessibilityScreenParser {
                 !token.contains("账单详情") &&
                 !token.contains("已送达") &&
                 !token.contains("正在配送") &&
+                !token.contains("未收款") &&
+                !token.contains("未确认") &&
+                !token.contains("已退回") &&
+                !token.contains("已退还") &&
+                !token.contains("重发转账") &&
+                !token.contains("查看转账") &&
+                !token.contains("常见问题") &&
+                !token.contains("联系客服") &&
+                !token.startsWith("转账时间") &&
+                !token.startsWith("收钱时间") &&
+                !token.startsWith("收款时间") &&
+                !token.startsWith("退还时间") &&
+                !token.startsWith("退款时间") &&
+                !token.startsWith("支付时间") &&
+                !token.startsWith("支付方式") &&
+                !token.startsWith("付款方式") &&
+                !token.startsWith("交易单号") &&
+                !token.startsWith("商户单号") &&
+                !token.startsWith("转账说明") &&
                 !token.endsWith("头像")
-        }
+        }?.let { tokens[it] }
         return candidate?.let { cleanMerchantName(it) }?.takeIf { it.isNotBlank() } ?: fallback
     }
 
@@ -810,8 +856,16 @@ object AccessibilityScreenParser {
             .removePrefix("付款给")
             .removePrefix("收款方：")
             .removePrefix("收款方:")
+            .removePrefix("收款方 ")
             .removePrefix("付款方：")
             .removePrefix("付款方:")
+            .removePrefix("付款方 ")
+            .removePrefix("商户全称：")
+            .removePrefix("商户全称:")
+            .removePrefix("商户全称 ")
+            .removePrefix("商户名称：")
+            .removePrefix("商户名称:")
+            .removePrefix("商户名称 ")
             .trim()
             .take(32)
     }

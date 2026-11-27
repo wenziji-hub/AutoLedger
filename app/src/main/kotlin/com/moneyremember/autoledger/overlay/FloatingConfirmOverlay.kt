@@ -36,6 +36,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Dynamic-Island inspired Obsidian Ink floating confirmation capsule.
@@ -56,8 +57,11 @@ class FloatingConfirmOverlay(
     private var totalMs: Long = 5000L
 
     @Volatile
-    var isShowing: Boolean = false
-        private set
+    private var activeVisible: Boolean = false
+    private val pendingShowCount = AtomicInteger(0)
+
+    val isShowing: Boolean
+        get() = activeVisible || pendingShowCount.get() > 0
 
     fun show(entity: TransactionEntity, timeoutSeconds: Int) {
         if (!Settings.canDrawOverlays(context)) {
@@ -65,42 +69,53 @@ class FloatingConfirmOverlay(
             return
         }
 
-        mainHandler.post {
-            dismissInternal()
-            currentTx = entity
-            totalMs = (timeoutSeconds.coerceIn(3, 15)) * 1000L
-            remainingMs = totalMs
-
-            val card = buildOverlayView(entity)
-            val params = WindowManager.LayoutParams(
-                WindowManager.LayoutParams.MATCH_PARENT,
-                WindowManager.LayoutParams.WRAP_CONTENT,
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
-                PixelFormat.TRANSLUCENT
-            ).apply {
-                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                y = dp(40)
-            }
-
+        // Flip isShowing synchronously on caller thread (e.g. Dispatchers.IO) before mainHandler runs
+        // so surgical Kinda OCR can never race and screenshot our own floating confirmation card.
+        pendingShowCount.incrementAndGet()
+        val posted = mainHandler.post {
             try {
-                card.alpha = 0f
-                card.translationY = -dp(20).toFloat()
-                windowManager.addView(card, params)
-                currentView = card
-                isShowing = true
-                card.animate()
-                    .alpha(1f)
-                    .translationY(0f)
-                    .setDuration(220L)
-                    .start()
-                startCountdown(card)
-            } catch (_: Exception) {
-                currentView = null
-                postFallbackNotification(entity)
+                dismissInternal(keepVisibleFlag = true)
+                currentTx = entity
+                totalMs = (timeoutSeconds.coerceIn(3, 15)) * 1000L
+                remainingMs = totalMs
+
+                val card = buildOverlayView(entity)
+                val params = WindowManager.LayoutParams(
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                    PixelFormat.TRANSLUCENT
+                ).apply {
+                    gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                    y = dp(40)
+                }
+
+                try {
+                    card.alpha = 0f
+                    card.translationY = -dp(20).toFloat()
+                    windowManager.addView(card, params)
+                    currentView = card
+                    activeVisible = true
+                    card.animate()
+                        .alpha(1f)
+                        .translationY(0f)
+                        .setDuration(220L)
+                        .start()
+                    startCountdown(card)
+                } catch (_: Exception) {
+                    currentView = null
+                    activeVisible = false
+                    postFallbackNotification(entity)
+                }
+            } finally {
+                pendingShowCount.decrementAndGet()
             }
+        }
+        if (!posted) {
+            pendingShowCount.decrementAndGet()
         }
     }
 
@@ -116,7 +131,7 @@ class FloatingConfirmOverlay(
         mainHandler.post { dismissInternal() }
     }
 
-    private fun dismissInternal() {
+    private fun dismissInternal(keepVisibleFlag: Boolean = false) {
         countdownRunnable?.let { mainHandler.removeCallbacks(it) }
         countdownRunnable = null
         currentView?.let { view ->
@@ -124,7 +139,9 @@ class FloatingConfirmOverlay(
         }
         currentView = null
         currentTx = null
-        isShowing = false
+        if (!keepVisibleFlag) {
+            activeVisible = false
+        }
     }
 
     private fun startCountdown(rootView: View) {

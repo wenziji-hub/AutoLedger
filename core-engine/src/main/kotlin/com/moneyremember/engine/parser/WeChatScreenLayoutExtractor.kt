@@ -259,11 +259,14 @@ object WeChatScreenLayoutExtractor {
 
             val bubbleTop = minOf(amountNode.top, footer.top)
             val bubbleBottom = maxOf(amountNode.bottom, footer.bottom)
+            val prevBubbleBottom = bubbles.lastOrNull()?.bottomPx ?: chatTopMin
+            val interiorTopMin = maxOf(prevBubbleBottom, footer.bottom - maxBubbleHeight)
 
             val interiorNodes = chatNodes.filter { n ->
                 n !== footer &&
                     n !== amountNode &&
-                    n.top >= bubbleTop - 40 &&
+                    n.top >= minOf(bubbleTop - 40, interiorTopMin) &&
+                    n.top >= prevBubbleBottom - 10 &&
                     n.bottom <= bubbleBottom + 40 &&
                     abs(n.left - footer.left) <= maxHorizontalShift &&
                     n.text.trim() !in setOf("转账", "微信转账", "¥", "￥")

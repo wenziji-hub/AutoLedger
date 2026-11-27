@@ -28,7 +28,8 @@ object TransactionDeduplicator {
     fun evaluate(
         candidate: ParsedTransaction,
         existingRecords: List<ExistingRecordSnapshot>,
-        windowMillis: Long = LIVE_WINDOW_MILLIS
+        windowMillis: Long = LIVE_WINDOW_MILLIS,
+        isReconciliation: Boolean = false
     ): DeduplicationDecision {
         // 1. Exact tradeNo match takes absolute priority
         val candidateTradeNo = candidate.tradeNo?.trim()?.takeIf { it.isNotBlank() }
@@ -43,7 +44,7 @@ object TransactionDeduplicator {
 
         // 2. Time-window + exact-amount + compatible-channel matching
         val bestMatch = existingRecords
-            .filter { existing -> isDuplicateCandidate(existing, candidate, windowMillis) }
+            .filter { existing -> isDuplicateCandidate(existing, candidate, windowMillis, isReconciliation) }
             .minByOrNull { abs(it.occurredAtMillis - candidate.occurredAtMillis) }
 
         if (bestMatch != null) {
@@ -61,7 +62,8 @@ object TransactionDeduplicator {
     private fun isDuplicateCandidate(
         existing: ExistingRecordSnapshot,
         candidate: ParsedTransaction,
-        windowMillis: Long
+        windowMillis: Long,
+        isReconciliation: Boolean = false
     ): Boolean {
         // Exact integer cent equality
         if (existing.amountCents != candidate.amountCents) return false
@@ -77,8 +79,28 @@ object TransactionDeduplicator {
             return false
         }
 
+        // Both have explicit post-transaction balances on the same platform/account that disagree =>
+        // definitely two distinct transactions (e.g., two ¥10.00 rows in the same minute of 「零钱明细」)!
+        if (existing.balanceAfterCents != null &&
+            candidate.balanceAfterCents != null &&
+            existing.balanceAfterCents != candidate.balanceAfterCents &&
+            existing.platform == candidate.platform &&
+            (existing.cardTail.isNullOrBlank() || candidate.cardTail.isNullOrBlank() || existing.cardTail == candidate.cardTail)
+        ) {
+            return false
+        }
+
         val timeDelta = abs(existing.occurredAtMillis - candidate.occurredAtMillis)
         if (timeDelta > windowMillis) return false
+
+        // Reconciliation pass (e.g., WeChat 「零钱明细」 minute-precision rows reconciling against
+        // live second-precision Accessibility captures whose delta can be 26-59s, or re-scanning the same detail rows)
+        if (isReconciliation &&
+            arePlatformsCompatible(existing, candidate) &&
+            isSameOrGenericMerchant(existing.merchant, candidate.merchant)
+        ) {
+            return true
+        }
 
         // Same Accessibility/OCR screen re-firing while user stays on the "支付成功"/"已收款" screen
         val isScreenSource = candidate.captureSource == CaptureSource.ACCESSIBILITY ||

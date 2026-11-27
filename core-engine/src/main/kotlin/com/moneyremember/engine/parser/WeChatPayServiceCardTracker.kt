@@ -283,9 +283,9 @@ class WeChatPayServiceCardTracker(
         }
 
         private fun findCardField(tokens: List<String>, keys: List<String>): String? {
-            for (i in tokens.indices) {
-                val token = tokens[i].trim()
-                for (key in keys) {
+            for (key in keys) {
+                for (i in tokens.indices) {
+                    val token = tokens[i].trim()
                     if (token == key || token == "$key:" || token == "$key：") {
                         val next = tokens.getOrNull(i + 1)?.trim()
                         if (!next.isNullOrBlank() && next !in cardNoiseTokens) {
@@ -293,6 +293,9 @@ class WeChatPayServiceCardTracker(
                         }
                     } else if (token.startsWith("$key:") || token.startsWith("$key：")) {
                         val inline = token.substringAfter(":").substringAfter("：").trim()
+                        if (inline.isNotBlank() && inline !in cardNoiseTokens) return inline
+                    } else if (token.startsWith("$key ")) {
+                        val inline = token.removePrefix(key).trim()
                         if (inline.isNotBlank() && inline !in cardNoiseTokens) return inline
                     }
                 }

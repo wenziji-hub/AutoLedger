@@ -2,6 +2,7 @@ package com.moneyremember.engine
 
 import com.moneyremember.engine.dedup.TransactionDeduplicator
 import com.moneyremember.engine.model.CaptureSource
+import com.moneyremember.engine.model.CategoryRule
 import com.moneyremember.engine.model.DeduplicationDecision
 import com.moneyremember.engine.model.ExistingRecordSnapshot
 import com.moneyremember.engine.model.PaymentPlatform
@@ -14,6 +15,8 @@ import com.moneyremember.engine.parser.ChatRedPacketBubble
 import com.moneyremember.engine.parser.ChatRoomTransferSnapshot
 import com.moneyremember.engine.parser.ChatTransferBubble
 import com.moneyremember.engine.parser.LauncherScreenMode
+import com.moneyremember.engine.parser.OcrReadingOrderSorter
+import com.moneyremember.engine.parser.OcrTextBox
 import com.moneyremember.engine.parser.RedPacketBubbleStatus
 import com.moneyremember.engine.parser.ScreenNodeInfo
 import com.moneyremember.engine.parser.TransferBubbleStatus
@@ -23,6 +26,7 @@ import com.moneyremember.engine.parser.WeChatPayServiceCard
 import com.moneyremember.engine.parser.WeChatPayServiceCardTracker
 import com.moneyremember.engine.parser.WeChatPayServiceSnapshot
 import com.moneyremember.engine.parser.WeChatPaymentDraftTracker
+import com.moneyremember.engine.parser.WeChatPaymentEnricher
 import com.moneyremember.engine.parser.WeChatScreenLayoutExtractor
 import com.moneyremember.engine.parser.WeChatWalletDetailParser
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -1236,5 +1240,324 @@ class WeChatZeroWalletFullFlowTest {
             zoneId = zone
         )
         assertNull(billDetail, "账单详情 must never be parsed by WeChatWalletDetailParser!")
+    }
+
+    @Test
+    fun `WeChatPaymentEnricher and AccessibilityScreenParser handle RemittanceDetailUI noise, space-separated OCR lines, and custom peer rules`() {
+        val draftTracker = WeChatPaymentDraftTracker()
+        val chatTracker = WeChatChatTransferTracker(zoneId = zone)
+        val customRules = listOf(CategoryRule(keyword = "孙奇远", category = "家人往来", priority = 100))
+
+        // 1. Incoming transfer RemittanceDetailUI sent 2h ago but accepted NOW, with 转账说明/午饭钱 + space-separated OCR timestamps
+        val incomingTexts = listOf(
+            "你已收款",
+            "￥66.00",
+            "已存入零钱，可直接消费",
+            "查看零钱",
+            "转账说明",
+            "午饭钱",
+            "转账时间 2026年11月27日 16:00:02",
+            "收钱时间 2026年11月27日 18:14:40",
+            "常见问题"
+        )
+        val rawIncoming = engine.parseAccessibility(
+            RawAccessibilityEvent(
+                packageName = AccessibilityScreenParser.PACKAGE_WECHAT,
+                className = "com.tencent.mm.plugin.remittance.ui.RemittanceDetailUI",
+                screenTexts = incomingTexts,
+                timestampMillis = baseMillis
+            ),
+            customRules = customRules,
+            captureSource = CaptureSource.OCR
+        )
+        assertNotNull(rawIncoming)
+        assertEquals(TransactionType.INCOME, rawIncoming!!.type)
+        assertEquals("微信转账收款", rawIncoming.merchant, "Must NOT leak 转账说明 or 午饭钱 as merchant!")
+        val enrichedIncoming = WeChatPaymentEnricher.enrich(
+            parsed = rawIncoming,
+            screenTexts = incomingTexts,
+            activeChatPeer = "孙奇远",
+            timestampMillis = baseMillis,
+            paymentDraftTracker = draftTracker,
+            chatTracker = chatTracker,
+            customRules = customRules
+        )
+        assertEquals("孙奇远", enrichedIncoming.merchant)
+        assertEquals("家人往来", enrichedIncoming.category)
+        assertEquals("微信零钱", enrichedIncoming.accountHint)
+
+        // 2. Outgoing pending transfer with "1天内对方未收款，将退还给你" -> enriched to activeChatPeer & registered as pending
+        val outgoingTexts = listOf(
+            "支付成功",
+            "待朋友确认收款",
+            "￥100.00",
+            "1天内对方未收款，将退还给你",
+            "重发转账消息",
+            "完成"
+        )
+        val rawOutgoing = engine.parseAccessibility(
+            RawAccessibilityEvent(
+                packageName = AccessibilityScreenParser.PACKAGE_WECHAT,
+                className = "com.tencent.kinda.framework.widget.base.UIPageFragmentActivity",
+                screenTexts = outgoingTexts,
+                timestampMillis = baseMillis
+            ),
+            customRules = customRules,
+            captureSource = CaptureSource.OCR
+        )
+        assertNotNull(rawOutgoing)
+        assertEquals("微信转账", rawOutgoing!!.merchant)
+        val enrichedOutgoing = WeChatPaymentEnricher.enrich(
+            parsed = rawOutgoing,
+            screenTexts = outgoingTexts,
+            activeChatPeer = "孙奇远",
+            timestampMillis = baseMillis,
+            paymentDraftTracker = draftTracker,
+            chatTracker = chatTracker,
+            customRules = customRules
+        )
+        assertEquals("孙奇远", enrichedOutgoing.merchant)
+        assertEquals("微信零钱", enrichedOutgoing.accountHint)
+
+        // 3. Friend-returned transfer RemittanceDetailUI with "已退回原支付方式" & space-separated 退还时间
+        val refundTexts = listOf(
+            "已退还",
+            "￥50.00",
+            "已退回原支付方式",
+            "转账时间 2026年11月27日 16:00:00",
+            "退还时间 2026年11月27日 18:14:30",
+            "联系客服"
+        )
+        val rawRefund = engine.parseAccessibility(
+            RawAccessibilityEvent(
+                packageName = AccessibilityScreenParser.PACKAGE_WECHAT,
+                className = "com.tencent.mm.plugin.remittance.ui.RemittanceDetailUI",
+                screenTexts = refundTexts,
+                timestampMillis = baseMillis
+            ),
+            customRules = customRules,
+            captureSource = CaptureSource.OCR
+        )
+        assertNotNull(rawRefund)
+        assertEquals(TransactionType.REFUND, rawRefund!!.type)
+        assertEquals("微信转账退还", rawRefund.merchant)
+        val enrichedRefund = WeChatPaymentEnricher.enrich(
+            parsed = rawRefund,
+            screenTexts = refundTexts,
+            activeChatPeer = "孙奇远",
+            timestampMillis = baseMillis,
+            paymentDraftTracker = draftTracker,
+            chatTracker = chatTracker,
+            customRules = customRules
+        )
+        assertEquals("孙奇远", enrichedRefund.merchant)
+
+        // 4. Historical space-separated OCR timestamp (>30 min old) MUST be rejected!
+        val historicalOcr = AccessibilityScreenParser.parse(
+            RawAccessibilityEvent(
+                packageName = AccessibilityScreenParser.PACKAGE_WECHAT,
+                className = "com.tencent.mm.plugin.remittance.ui.RemittanceDetailUI",
+                screenTexts = listOf(
+                    "你已收款",
+                    "￥66.00",
+                    "已存入零钱",
+                    "收钱时间 2026年11月27日 15:00:00"
+                ),
+                timestampMillis = baseMillis
+            ),
+            captureSource = CaptureSource.OCR
+        )
+        assertNull(historicalOcr, "Historical space-separated OCR timestamp must be rejected!")
+
+        // 5. Space-separated OCR QR payment ("收款方 瑞幸咖啡" + "支付方式 零钱") & single-node CollectMainUI receipt
+        val qrPayOcr = AccessibilityScreenParser.parse(
+            RawAccessibilityEvent(
+                packageName = AccessibilityScreenParser.PACKAGE_WECHAT,
+                className = "com.tencent.kinda.framework.widget.base.UIPageFragmentActivity",
+                screenTexts = listOf("支付成功", "收款方 瑞幸咖啡", "￥18.50", "支付方式 零钱", "完成"),
+                timestampMillis = baseMillis
+            ),
+            captureSource = CaptureSource.OCR
+        )
+        assertNotNull(qrPayOcr)
+        assertEquals("瑞幸咖啡", qrPayOcr!!.merchant)
+        assertEquals("零钱", qrPayOcr.accountHint)
+
+        val qrCollectTexts = listOf("二维码收款", "扫一扫向我付钱", "张三 已付款 ￥15.00")
+        val rawQrCollect = AccessibilityScreenParser.parse(
+            RawAccessibilityEvent(
+                packageName = AccessibilityScreenParser.PACKAGE_WECHAT,
+                className = "com.tencent.mm.plugin.collect.ui.CollectMainUI",
+                screenTexts = qrCollectTexts,
+                timestampMillis = baseMillis
+            )
+        )
+        assertNotNull(rawQrCollect)
+        assertEquals(TransactionType.INCOME, rawQrCollect!!.type)
+        assertEquals(1500L, rawQrCollect.amountCents)
+        assertEquals("张三", rawQrCollect.merchant)
+        val enrichedQrCollect = WeChatPaymentEnricher.enrich(
+            parsed = rawQrCollect,
+            screenTexts = qrCollectTexts,
+            activeChatPeer = "孙奇远",
+            timestampMillis = baseMillis,
+            paymentDraftTracker = draftTracker,
+            chatTracker = chatTracker
+        )
+        assertEquals("张三", enrichedQrCollect.merchant, "QR collect must NOT be contaminated by activeChatPeer!")
+    }
+
+    @Test
+    fun `OcrReadingOrderSorter and WeChatWalletDetailParser handle 28px boundary straddle, merged inline OCR rows, Unicode minus, and out-of-order tokens`() {
+        // 1. Boxes straddling a 28px boundary (top=278 vs top=282): naive top/28 put "-12.50" BEFORE title!
+        val boxes = listOf(
+            OcrTextBox("扫二维码付款-给美宜佳", left = 40, top = 282, right = 540, bottom = 330),
+            OcrTextBox("-12.50", left = 960, top = 278, right = 1140, bottom = 328),
+            OcrTextBox("11月27日 18:10", left = 40, top = 342, right = 360, bottom = 380),
+            OcrTextBox("余额 180.50", left = 920, top = 338, right = 1140, bottom = 378),
+            OcrTextBox("二维码收款-来自孙奇远", left = 40, top = 462, right = 540, bottom = 510),
+            OcrTextBox("+66.00", left = 960, top = 458, right = 1140, bottom = 508),
+            OcrTextBox("11月27日 18:05", left = 40, top = 522, right = 360, bottom = 560),
+            OcrTextBox("余额 193.00", left = 920, top = 518, right = 1140, bottom = 558)
+        )
+        val sortedLines = OcrReadingOrderSorter.sortToLines(boxes)
+        assertEquals(
+            listOf(
+                "扫二维码付款-给美宜佳", "-12.50",
+                "11月27日 18:10", "余额 180.50",
+                "二维码收款-来自孙奇远", "+66.00",
+                "11月27日 18:05", "余额 193.00"
+            ),
+            sortedLines
+        )
+
+        // 2. Inline merged OCR rows + Unicode minus "−12.50" in headerless mode
+        val mergedBatch = WeChatWalletDetailParser.parse(
+            event = RawAccessibilityEvent(
+                packageName = AccessibilityScreenParser.PACKAGE_WECHAT,
+                className = "com.tencent.kinda.framework.widget.base.UIPageFragmentActivity",
+                screenTexts = listOf(
+                    "扫二维码付款-给美宜佳 −12.50",
+                    "11月27日 18:10 余额 180.50",
+                    "二维码收款-来自孙奇远 +66.00",
+                    "11月27日 18:05 余额 193.00"
+                ),
+                timestampMillis = baseMillis
+            ),
+            zoneId = zone,
+            captureSource = CaptureSource.OCR
+        )
+        assertNotNull(mergedBatch)
+        assertEquals(2, mergedBatch!!.transactions.size)
+        assertEquals("美宜佳", mergedBatch.transactions[0].merchant)
+        assertEquals(1250L, mergedBatch.transactions[0].amountCents)
+        assertEquals(CaptureSource.OCR, mergedBatch.transactions[0].captureSource)
+        assertEquals("孙奇远", mergedBatch.transactions[1].merchant)
+        assertEquals(6600L, mergedBatch.transactions[1].amountCents)
+        assertEquals(19300L, mergedBatch.transactions[1].balanceAfterCents)
+
+        // 3. Even if tokens arrive amount-first, Row 2 must NEVER steal Row 1's title or timestamp!
+        val outOfOrderBatch = WeChatWalletDetailParser.parse(
+            event = RawAccessibilityEvent(
+                packageName = AccessibilityScreenParser.PACKAGE_WECHAT,
+                className = "com.tencent.kinda.framework.widget.base.UIPageFragmentActivity",
+                screenTexts = listOf(
+                    "-12.50", "扫二维码付款-给美宜佳", "余额 180.50", "11月27日 18:10",
+                    "+66.00", "二维码收款-来自孙奇远", "余额 193.00", "11月27日 18:05"
+                ),
+                timestampMillis = baseMillis
+            ),
+            zoneId = zone,
+            captureSource = CaptureSource.OCR
+        )
+        assertNotNull(outOfOrderBatch)
+        assertEquals(2, outOfOrderBatch!!.transactions.size)
+        assertEquals("美宜佳", outOfOrderBatch.transactions[0].merchant)
+        assertEquals("孙奇远", outOfOrderBatch.transactions[1].merchant)
+        assertTrue(outOfOrderBatch.transactions[0].occurredAtMillis != outOfOrderBatch.transactions[1].occurredAtMillis)
+    }
+
+    @Test
+    fun `chat tracker, draft tracker, and layout extractor handle status variants, post-scroll red packets, exclusive group red packets, and above-amount status layout`() {
+        // 1. Additional WeChat transfer status variants
+        assertEquals(TransferBubbleStatus.ACCEPTED, WeChatChatTransferTracker.classifyStatus("对方已收款"))
+        assertEquals(TransferBubbleStatus.ACCEPTED, WeChatChatTransferTracker.classifyStatus("已被对方收款"))
+        assertEquals(TransferBubbleStatus.ACCEPTED, WeChatChatTransferTracker.classifyStatus("已被你接收"))
+        assertEquals(TransferBubbleStatus.ACCEPTED, WeChatChatTransferTracker.classifyStatus("已接收"))
+        assertEquals(TransferBubbleStatus.REFUNDED, WeChatChatTransferTracker.classifyStatus("已被对方退还"))
+
+        // 2. Exclusive red packet in a group chat whose title has NO "群" or "(N)" + sent right after scrolling
+        val draftTracker = WeChatPaymentDraftTracker()
+        val chatTracker = WeChatChatTransferTracker(zoneId = zone)
+        // User scrolled right before tapping + -> 红包 (prev.justScrolled == true)
+        chatTracker.evaluate(
+            ChatRoomTransferSnapshot(
+                peerName = "快乐一家人",
+                bubbles = emptyList(),
+                timestampMillis = baseMillis,
+                screenHeightPx = 2400,
+                justScrolled = true,
+                redPacketBubbles = emptyList()
+            ),
+            draftTracker
+        )
+        draftTracker.observeScreen(
+            activityClass = "com.tencent.mm.plugin.luckymoney.ui.LuckyMoneyExclusivePrepareUI",
+            rawTexts = listOf("发专属红包", "发给谁", "小王", "金额", "88.00", "元", "￥88.00", "塞钱进红包"),
+            activeChatPeer = "快乐一家人",
+            timestampMillis = baseMillis + 1_000L
+        )
+        draftTracker.observeScreen(
+            activityClass = "com.tencent.kinda.framework.widget.base.UIPageFragmentActivity",
+            rawTexts = listOf("请输入支付密码", "微信红包", "￥88.00", "付款方式 微信零钱 (剩余¥500.00)"),
+            activeChatPeer = "快乐一家人",
+            timestampMillis = baseMillis + 2_000L
+        )
+        val rpMatches = chatTracker.evaluate(
+            ChatRoomTransferSnapshot(
+                peerName = "快乐一家人",
+                bubbles = emptyList(),
+                timestampMillis = baseMillis + 3_500L,
+                screenHeightPx = 2400,
+                justScrolled = false,
+                redPacketBubbles = listOf(
+                    ChatRedPacketBubble(
+                        side = ChatBubbleSide.RIGHT,
+                        status = RedPacketBubbleStatus.UNOPENED,
+                        topPx = 1500,
+                        bottomPx = 1760,
+                        blessing = "生日快乐",
+                        timeDividerAbove = "下午6:14"
+                    )
+                )
+            ),
+            draftTracker
+        )
+        assertEquals(1, rpMatches.size, "Password-confirmed exclusive red packet in unnamed group after scroll must be captured!")
+        assertEquals(8800L, rpMatches[0].transaction.amountCents)
+        assertEquals("微信零钱", rpMatches[0].transaction.accountHint)
+
+        // 3. Transfer bubble where status node sits 70px ABOVE amountNode
+        val nodes = listOf(
+            ScreenNodeInfo("返回", 20, 100, 120, 180),
+            ScreenNodeInfo("孙奇远", 180, 110, 420, 170),
+            ScreenNodeInfo("聊天信息", 950, 100, 1060, 180),
+            ScreenNodeInfo("孙奇远头像", 30, 880, 140, 990, isAvatar = true),
+            ScreenNodeInfo("已被接收", 220, 880, 420, 930),
+            ScreenNodeInfo("￥66.00", 220, 955, 460, 1015),
+            ScreenNodeInfo("微信转账", 220, 1070, 400, 1110),
+            ScreenNodeInfo("按住 说话", 180, 2240, 860, 2340)
+        )
+        val (snap, _) = WeChatScreenLayoutExtractor.extractChatRoomSnapshot(
+            peerName = "孙奇远",
+            nodes = nodes,
+            screenWidth = 1080,
+            screenHeight = 2400,
+            timestampMillis = baseMillis,
+            justScrolled = false
+        )
+        assertEquals(1, snap.bubbles.size)
+        assertEquals(TransferBubbleStatus.ACCEPTED, snap.bubbles[0].status)
+        assertEquals(6600L, snap.bubbles[0].amountCents)
     }
 }

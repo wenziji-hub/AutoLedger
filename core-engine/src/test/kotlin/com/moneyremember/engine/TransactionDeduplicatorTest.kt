@@ -1,5 +1,6 @@
 package com.moneyremember.engine
 
+import com.moneyremember.engine.dedup.TransactionDeduplicator
 import com.moneyremember.engine.model.CaptureSource
 import com.moneyremember.engine.model.CategoryRule
 import com.moneyremember.engine.model.DeduplicationDecision
@@ -210,5 +211,62 @@ class TransactionDeduplicatorTest {
             assertTrue(keepReal is DeduplicationDecision.MergeWithExisting)
             assertEquals(realPeer, (keepReal as DeduplicationDecision.MergeWithExisting).mergedMerchant)
         }
+    }
+
+    @Test
+    fun `wallet detail reconciliation merges 45s minute-rounding gap without duplicating and separates distinct same-minute balances`() {
+        // Live Accessibility capture occurred at 18:10:45 (balanceAfterCents = null)
+        val liveCapture = ExistingRecordSnapshot(
+            id = 601L,
+            amountCents = 1000L,
+            type = TransactionType.EXPENSE,
+            platform = PaymentPlatform.WECHAT,
+            merchant = "美宜佳便利店",
+            accountHint = "微信零钱",
+            balanceAfterCents = null,
+            occurredAtMillis = baseTime + 45_000L,
+            sources = setOf(CaptureSource.ACCESSIBILITY)
+        )
+
+        // 零钱明细 displays minute precision 18:10:00 (delta = 45s > 25s!) with exact balance ¥190.00
+        val walletRow1 = ParsedTransaction(
+            amountCents = 1000L,
+            type = TransactionType.EXPENSE,
+            platform = PaymentPlatform.WECHAT,
+            captureSource = CaptureSource.ACCESSIBILITY,
+            merchant = "美宜佳便利店",
+            accountHint = "微信零钱",
+            balanceAfterCents = 19000L,
+            occurredAtMillis = baseTime
+        )
+        val mergeDecision = TransactionDeduplicator.evaluate(
+            candidate = walletRow1,
+            existingRecords = listOf(liveCapture),
+            windowMillis = TransactionDeduplicator.BILL_RECONCILE_WINDOW_MILLIS,
+            isReconciliation = true
+        )
+        assertTrue(mergeDecision is DeduplicationDecision.MergeWithExisting, "45s minute-rounding gap must merge during wallet detail reconciliation!")
+        assertEquals(601L, (mergeDecision as DeduplicationDecision.MergeWithExisting).existingId)
+        assertEquals(19000L, mergeDecision.mergedBalanceAfterCents)
+
+        // Second distinct ¥10.00 payment in the exact same minute (18:10:00) with different post-tx balance ¥180.00
+        val liveWithBalance = liveCapture.copy(balanceAfterCents = 19000L)
+        val walletRow2 = walletRow1.copy(balanceAfterCents = 18000L)
+        val insertSecond = TransactionDeduplicator.evaluate(
+            candidate = walletRow2,
+            existingRecords = listOf(liveWithBalance),
+            windowMillis = TransactionDeduplicator.BILL_RECONCILE_WINDOW_MILLIS,
+            isReconciliation = true
+        )
+        assertTrue(insertSecond is DeduplicationDecision.InsertNew, "Distinct balanceAfterCents in same minute must NOT be dropped as duplicate!")
+
+        // Re-scanning 零钱明细 a second time with identical balanceAfterCents MUST ignore as duplicate
+        val rescanRow1 = TransactionDeduplicator.evaluate(
+            candidate = walletRow1,
+            existingRecords = listOf(liveWithBalance),
+            windowMillis = TransactionDeduplicator.BILL_RECONCILE_WINDOW_MILLIS,
+            isReconciliation = true
+        )
+        assertTrue(rescanRow1 is DeduplicationDecision.IgnoreDuplicate, "Identical wallet detail row re-scan must be ignored!")
     }
 }

@@ -15,6 +15,7 @@ import androidx.core.content.ContextCompat
 data class CaptureHealthStatus(
     val accessibilityEnabled: Boolean,
     val accessibilityLiveConnected: Boolean,
+    val accessibilityCanTakeScreenshot: Boolean = true,
     val notificationListenerEnabled: Boolean,
     val notificationLiveConnected: Boolean,
     val overlayPermissionGranted: Boolean,
@@ -26,6 +27,11 @@ data class CaptureHealthStatus(
     /** True when system toggle says ON but ROM killed the service binder (zombie state). */
     val isAccessibilityZombie: Boolean
         get() = accessibilityEnabled && !accessibilityLiveConnected
+
+    val needsAccessibilityReenableForScreenshot: Boolean
+        get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+            accessibilityLiveConnected &&
+            !accessibilityCanTakeScreenshot
 
     val isNotificationZombie: Boolean
         get() = notificationListenerEnabled && !notificationLiveConnected
@@ -50,12 +56,18 @@ object PermissionGuardHelper {
     fun checkHealth(context: Context): CaptureHealthStatus {
         val a11ySetting = isAccessibilitySettingOn(context)
         val a11yLive = AutoLedgerAccessibilityService.isConnected.value
+        val a11yScreenshot = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            !a11yLive || AutoLedgerAccessibilityService.canTakeScreenshot.value
+        } else {
+            true
+        }
         val notifSetting = isNotificationSettingOn(context)
         val notifLive = PaymentNotificationListenerService.isConnected.value
 
         return CaptureHealthStatus(
             accessibilityEnabled = a11ySetting || a11yLive,
             accessibilityLiveConnected = a11yLive,
+            accessibilityCanTakeScreenshot = a11yScreenshot,
             notificationListenerEnabled = notifSetting || notifLive,
             notificationLiveConnected = notifLive,
             overlayPermissionGranted = Settings.canDrawOverlays(context),

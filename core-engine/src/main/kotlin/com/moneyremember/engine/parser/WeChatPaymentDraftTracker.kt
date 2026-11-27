@@ -15,7 +15,8 @@ data class WeChatPaymentDraft(
     val peerOrMerchant: String,
     val accountHint: String?,
     val armedAtMillis: Long,
-    val passwordSheetSeen: Boolean = false
+    val passwordSheetSeen: Boolean = false,
+    val chatRoomPeer: String = ""
 )
 
 data class CachedPaymentMethod(
@@ -114,7 +115,8 @@ class WeChatPaymentDraftTracker {
                     peerOrMerchant = activeChatPeer.trim(),
                     accountHint = method?.takeUnless { isCreditCardOrPayLater(it) },
                     armedAtMillis = timestampMillis,
-                    passwordSheetSeen = true
+                    passwordSheetSeen = true,
+                    chatRoomPeer = activeChatPeer.trim()
                 )
             }
             return WeChatDraftKind.MERCHANT_PAY
@@ -136,7 +138,8 @@ class WeChatPaymentDraftTracker {
                     accountHint = safeRecentMethod,
                     armedAtMillis = timestampMillis,
                     passwordSheetSeen = activeRedPacketDraft?.passwordSheetSeen == true &&
-                        activeRedPacketDraft?.amountCents == totalCents
+                        activeRedPacketDraft?.amountCents == totalCents,
+                    chatRoomPeer = activeChatPeer.trim()
                 )
                 return WeChatDraftKind.RED_PACKET
             }
@@ -210,10 +213,14 @@ class WeChatPaymentDraftTracker {
     fun consumeRedPacketDraft(peerName: String, timestampMillis: Long): WeChatPaymentDraft? {
         pruneExpired(timestampMillis)
         val draft = activeRedPacketDraft ?: return null
-        if (draft.peerOrMerchant.isNotBlank() && peerName.isNotBlank() && !peersCompatible(draft.peerOrMerchant, peerName)) {
-            // Allow exclusive red packets inside group chats (group titles end with "(5)" / "（5）" or contain "群")
-            if (!isLikelyGroupTitle(draft.peerOrMerchant) && !isLikelyGroupTitle(peerName)) {
-                return null
+        if (peerName.isNotBlank()) {
+            val matchesRecipient = draft.peerOrMerchant.isBlank() || peersCompatible(draft.peerOrMerchant, peerName)
+            val matchesRoom = draft.chatRoomPeer.isNotBlank() && peersCompatible(draft.chatRoomPeer, peerName)
+            if (!matchesRecipient && !matchesRoom) {
+                // Allow exclusive red packets inside group chats (group titles end with "(5)" / "（5）" or contain "群")
+                if (!isLikelyGroupTitle(draft.peerOrMerchant) && !isLikelyGroupTitle(peerName)) {
+                    return null
+                }
             }
         }
         activeRedPacketDraft = null
@@ -410,16 +417,26 @@ class WeChatPaymentDraftTracker {
 
         private fun normalizeMethodToken(token: String): String? {
             val t = token.trim()
+                .removePrefix("使用")
+                .removePrefix("优先使用")
+                .trim()
             if (t.isEmpty()) return null
             Regex("""([^\s:：,，(（]{2,10}银行(?:储蓄卡|信用卡|借记卡)?\s*[（(]?\d{4}[)）]?)""").find(t)?.let {
                 return it.groupValues[1].trim()
             }
+            val compact = t.replace(" ", "")
             return when {
-                t == "零钱通" || t.startsWith("零钱通(") || t.startsWith("零钱通（") -> "微信零钱通"
-                t == "分付" || t.startsWith("分付(") || t.startsWith("分付（") -> "微信分付"
-                t == "亲属卡" || t.startsWith("亲属卡(") || t.startsWith("亲属卡（") -> "微信亲属卡"
-                t == "零钱" || t == "微信零钱" || t.startsWith("零钱(") || t.startsWith("零钱（") ||
-                    t.startsWith("零钱 剩余") || t.startsWith("零钱剩余") -> "微信零钱"
+                compact == "零钱通" || compact == "微信零钱通" ||
+                    compact.startsWith("零钱通(") || compact.startsWith("零钱通（") ||
+                    compact.startsWith("微信零钱通(") || compact.startsWith("微信零钱通（") -> "微信零钱通"
+                compact == "分付" || compact == "微信分付" ||
+                    compact.startsWith("分付(") || compact.startsWith("分付（") -> "微信分付"
+                compact == "亲属卡" || compact == "微信亲属卡" ||
+                    compact.startsWith("亲属卡(") || compact.startsWith("亲属卡（") -> "微信亲属卡"
+                compact == "零钱" || compact == "微信零钱" ||
+                    compact.startsWith("零钱(") || compact.startsWith("零钱（") ||
+                    compact.startsWith("微信零钱(") || compact.startsWith("微信零钱（") ||
+                    compact.startsWith("零钱剩余") || compact.startsWith("零钱支付") -> "微信零钱"
                 else -> null
             }
         }
@@ -439,14 +456,17 @@ class WeChatPaymentDraftTracker {
         }
 
         private fun extractFieldValue(tokens: List<String>, keys: List<String>): String? {
-            for (i in tokens.indices) {
-                val t = tokens[i].trim()
-                for (key in keys) {
+            for (key in keys) {
+                for (i in tokens.indices) {
+                    val t = tokens[i].trim()
                     if (t == key || t == "$key:" || t == "$key：") {
                         val next = tokens.getOrNull(i + 1)?.trim()
                         if (!next.isNullOrBlank()) return next
                     } else if (t.startsWith("$key:") || t.startsWith("$key：")) {
                         val inline = t.substringAfter(":").substringAfter("：").trim()
+                        if (inline.isNotBlank()) return inline
+                    } else if (t.startsWith("$key ")) {
+                        val inline = t.removePrefix(key).trim()
                         if (inline.isNotBlank()) return inline
                     }
                 }

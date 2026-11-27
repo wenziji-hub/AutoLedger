@@ -361,7 +361,8 @@ class LedgerRepository(
             when (val decision = TransactionDeduplicator.evaluate(
                 candidate = categorized,
                 existingRecords = snapshots,
-                windowMillis = TransactionDeduplicator.BILL_RECONCILE_WINDOW_MILLIS
+                windowMillis = TransactionDeduplicator.BILL_RECONCILE_WINDOW_MILLIS,
+                isReconciliation = true
             )) {
                 is DeduplicationDecision.InsertNew -> {
                     val tx = decision.transaction
@@ -378,7 +379,7 @@ class LedgerRepository(
                             amountCents = tx.amountCents,
                             type = tx.type.name,
                             platform = tx.platform.name,
-                            captureSources = CaptureSource.ACCESSIBILITY.name,
+                            captureSources = tx.captureSource.name,
                             merchant = tx.merchant,
                             category = tx.category,
                             accountName = normalizedAccount,
@@ -440,8 +441,9 @@ class LedgerRepository(
 
         if (insertedCount > 0 || mergedCount > 0 || balanceChanged) {
             val balPart = latestBalance?.let { "，${batch.accountName}余额校准为 ${MoneyFormat.formatYuan(it)}" }.orEmpty()
+            val batchSource = batch.transactions.firstOrNull()?.captureSource ?: CaptureSource.ACCESSIBILITY
             logCapture(
-                source = CaptureSource.ACCESSIBILITY.name,
+                source = batchSource.name,
                 packageOrSender = "零钱明细",
                 rawText = "补录${insertedCount}笔，补全${mergedCount}笔，去重跳过${skippedCount}笔$balPart",
                 outcome = "WALLET_SYNC",

@@ -1,6 +1,7 @@
 package com.moneyremember.autoledger.capture
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.graphics.Rect
 import android.os.Build
 import android.os.Handler
@@ -70,6 +71,12 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         _isConnected.value = true
+        _canTakeScreenshot.value = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val caps = runCatching { serviceInfo?.capabilities ?: 0 }.getOrDefault(0)
+            (caps and AccessibilityServiceInfo.CAPABILITY_CAN_TAKE_SCREENSHOT) != 0
+        } else {
+            false
+        }
         CaptureGuardService.start(applicationContext)
         PaymentNotificationListenerService.requestRebindSafe(applicationContext)
     }
@@ -81,6 +88,7 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
     override fun onDestroy() {
         super.onDestroy()
         _isConnected.value = false
+        _canTakeScreenshot.value = false
         clearPendingCallbacks()
         kindaOcrHelper.close()
         CaptureGuardService.refreshNotification(applicationContext)
@@ -132,11 +140,16 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
             return
         }
 
-        // 2. Track scrolling inside WeChat chat rooms (`LauncherUI` & `ChattingUI`) so scrolling old history NEVER triggers false positives
+        // 2. Track scrolling inside WeChat chat rooms (`LauncherUI` & `ChattingUI`) so scrolling old history NEVER triggers false positives,
+        //    and also trigger throttled Accessibility sync when scrolling WeChat 「零钱明细」 pages!
         if (event.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED) {
-            if (pkg == AccessibilityScreenParser.PACKAGE_WECHAT && isWeChatLauncherOrChatActivity(effectiveClass)) {
-                lastChatScrollAtMillis = now
-                scheduleThrottledScan(pkg, effectiveClass, null)
+            if (pkg == AccessibilityScreenParser.PACKAGE_WECHAT) {
+                if (isWeChatLauncherOrChatActivity(effectiveClass)) {
+                    lastChatScrollAtMillis = now
+                    scheduleThrottledScan(pkg, effectiveClass, null)
+                } else if (isWeChatAsyncPayOrWalletActivity(effectiveClass)) {
+                    scheduleThrottledScan(pkg, effectiveClass, null)
+                }
             }
             return
         }
@@ -362,7 +375,11 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
                         timestampMillis = now
                     )
                 }
-                return
+                val isInlinePaySuccessOnPayCode = activeClass.lowercase().contains("offlinecoinpurse") &&
+                    draftTexts.any { it.contains("支付成功") || it.contains("付款成功") }
+                if (!isInlinePaySuccessOnPayCode) {
+                    return
+                }
             }
 
             // Route B: Payment results, red packet details, QR receipts, bill details, wallet balance & 「零钱明细」 pages
@@ -486,6 +503,12 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
                         }
                     )
                 }
+            },
+            onSkippedOrFailed = { reason ->
+                if (reason == "takeScreenshot_failed:2") {
+                    _canTakeScreenshot.value = false
+                }
+                coordinator.onKindaOcrSkippedOrFailed(expectedActivityClass, reason)
             }
         )
     }
@@ -775,5 +798,8 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
 
         private val _isConnected = MutableStateFlow(false)
         val isConnected: StateFlow<Boolean> = _isConnected
+
+        private val _canTakeScreenshot = MutableStateFlow(false)
+        val canTakeScreenshot: StateFlow<Boolean> = _canTakeScreenshot
     }
 }

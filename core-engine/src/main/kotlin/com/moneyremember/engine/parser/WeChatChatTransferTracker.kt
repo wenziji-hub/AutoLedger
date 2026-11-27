@@ -608,7 +608,7 @@ class WeChatChatTransferTracker(
                         (snapshot.screenHeightPx <= 0 || lastRp.bottomPx >= (snapshot.screenHeightPx * 0.45).toInt())
 
                     val newRightRedPacketConfirmed = (canTrustLiveAppend && ((rpNotPulledDown && (curRightRpCount > prevRightRpCount || rpAppendedWhileFull)) || rpReplacedTopWithNewBottom)) ||
-                        ((prev == null || reenteredFromHome) && activeRpDraft.passwordSheetSeen && lastRp.status == RedPacketBubbleStatus.UNOPENED)
+                        ((prev == null || prev.justScrolled || reenteredFromHome) && activeRpDraft.passwordSheetSeen && lastRp.status == RedPacketBubbleStatus.UNOPENED)
 
                     if (newRightRedPacketConfirmed) {
                         val consumed = draftTracker.consumeRedPacketDraft(resolvedPeer, now)
@@ -899,9 +899,15 @@ class WeChatChatTransferTracker(
             return when {
                 t.contains("已过期") || t.contains("过期退还") ->
                     TransferBubbleStatus.EXPIRED
-                t.contains("已退还") || t.contains("已被退还") || t.contains("已退款") || t.contains("退回") ->
+                t.contains("已退还") || t.contains("已被退还") || t.contains("已被对方退还") ||
+                    t.contains("对方已退还") || t.contains("朋友已退还") ||
+                    t.contains("已退款") || t.contains("退回") ->
                     TransferBubbleStatus.REFUNDED
-                t.contains("已被接收") || t.contains("已被收款") || t.contains("已被领取") ->
+                t.contains("已被接收") || t.contains("已被收款") || t.contains("已被领取") ||
+                    t.contains("已被对方收款") || t.contains("已被对方接收") || t.contains("已被你接收") ||
+                    t.contains("对方已收款") || t.contains("对方已收钱") ||
+                    t.contains("朋友已收款") || t.contains("朋友已收钱") ||
+                    t == "已接收" ->
                     TransferBubbleStatus.ACCEPTED
                 t == "已收款" || t == "已收钱" || t.startsWith("已收款") || t.startsWith("已收钱") ||
                     t.contains("你已收款") || t.contains("你已收钱") ->
