@@ -22,5 +22,7 @@
 
 # Keep Shizuku API, Provider, AIDL interface, and remote UserService constructors
 -keep class rikka.shizuku.** { *; }
+-keep class moe.shizuku.** { *; }
 -keep class com.moneyremember.autoledger.shizuku.** { *; }
 -dontwarn rikka.shizuku.**
+-dontwarn moe.shizuku.**
