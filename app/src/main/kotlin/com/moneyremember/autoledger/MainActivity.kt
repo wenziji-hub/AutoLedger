@@ -42,6 +42,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import com.moneyremember.autoledger.capture.AccessibilityBlackboxLogger
 import com.moneyremember.autoledger.capture.ApproximateBackgroundLocation
 import com.moneyremember.autoledger.capture.CaptureGuardService
 import com.moneyremember.autoledger.capture.PaymentNotificationListenerService
@@ -127,6 +128,15 @@ class MainActivity : ComponentActivity() {
             applyExcludeFromRecents(true)
         }
         super.onStop()
+    }
+
+    override fun onDestroy() {
+        AccessibilityBlackboxLogger.log(
+            this,
+            "MAIN_ACTIVITY_DESTROY",
+            "isFinishing=$isFinishing changingConfig=$isChangingConfigurations"
+        )
+        super.onDestroy()
     }
 
     private fun applyExcludeFromRecents(exclude: Boolean) {

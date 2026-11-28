@@ -4,6 +4,7 @@ import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.os.Build
+import com.moneyremember.autoledger.capture.AccessibilityBlackboxLogger
 import com.moneyremember.autoledger.capture.CaptureCoordinator
 import com.moneyremember.autoledger.capture.CaptureGuardService
 import com.moneyremember.autoledger.capture.GuardWatchdogJobService
@@ -41,6 +42,7 @@ class AutoLedgerApp : Application() {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        AccessibilityBlackboxLogger.init(this)
 
         createNotificationChannels()
 

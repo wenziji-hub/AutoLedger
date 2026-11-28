@@ -92,9 +92,25 @@ class CaptureGuardService : Service() {
         activeInstance = this
         isRunning = true
 
-        // Always satisfy startForeground immediately with safe SPECIAL_USE base type first,
-        // then dynamically promote to SPECIAL_USE|LOCATION only when explicitly enabled & permitted.
-        promoteForegroundOnMain(withLocation = locationForegroundActive)
+        // Always satisfy startForeground immediately with safe SPECIAL_USE base type first;
+        // if the OS refuses foreground promotion (e.g. Android 14+ background restriction),
+        // stop cleanly instead of crashing the whole process (and killing Accessibility!) 5s later.
+        val promoted = promoteForegroundOnMain(withLocation = locationForegroundActive)
+        if (!promoted) {
+            AccessibilityBlackboxLogger.log(
+                applicationContext,
+                "GUARD_FGS_PROMOTE_FAILED",
+                "action=${intent?.action ?: "null"} -> stopping cleanly to protect Accessibility"
+            )
+            isRunning = false
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        AccessibilityBlackboxLogger.log(
+            applicationContext,
+            "GUARD_FGS_STARTED",
+            "action=${intent?.action ?: "recreated"} locFgs=$locationForegroundActive"
+        )
         // Match dsh-Go's DshService & CompanionAlwaysOnService: hold PARTIAL_WAKE_LOCK while
         // the foreground guard service is running so HyperOS does not freeze binder IPC on sleep.
         acquireWakeLock()
@@ -112,7 +128,25 @@ class CaptureGuardService : Service() {
         return START_STICKY
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // Record the exact moment Recents card was swiped away into blackbox (do NOT spawn Alarm/toggle churn!)
+        AccessibilityBlackboxLogger.log(
+            applicationContext,
+            "GUARD_ON_TASK_REMOVED",
+            "a11yLive=${AutoLedgerAccessibilityService.isConnected.value} " +
+                "a11yListed=${AccessibilityBlackboxLogger.isA11ySettingListed(applicationContext)} " +
+                "silentAudio=${silentAudio.isPlaying} locGuard=${::approxLocation.isInitialized && approxLocation.isRegistered}"
+        )
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
+        AccessibilityBlackboxLogger.log(
+            applicationContext,
+            "GUARD_DESTROY",
+            "explicitStop=$userExplicitlyStopped a11yLive=${AutoLedgerAccessibilityService.isConnected.value} " +
+                "a11yListed=${AccessibilityBlackboxLogger.isA11ySettingListed(applicationContext)}"
+        )
         isRunning = false
         if (activeInstance === this) {
             activeInstance = null
@@ -225,10 +259,15 @@ class CaptureGuardService : Service() {
             }
             locationForegroundActive = allowLocation
             true
-        } catch (_: Throwable) {
+        } catch (err: Throwable) {
+            AccessibilityBlackboxLogger.log(
+                applicationContext,
+                "GUARD_START_FG_ERR",
+                "withLocation=$allowLocation err=${err.javaClass.simpleName}:${err.message}"
+            )
             if (allowLocation) {
                 // Fallback safely to SPECIAL_USE if OS rejects LOCATION promotion
-                runCatching {
+                val fallbackOk = runCatching {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                         ServiceCompat.startForeground(
                             this,
@@ -239,8 +278,9 @@ class CaptureGuardService : Service() {
                     } else {
                         startForeground(GUARD_NOTIFICATION_ID, notification)
                     }
-                }
+                }.isSuccess
                 locationForegroundActive = false
+                return fallbackOk
             }
             false
         }
@@ -425,6 +465,12 @@ class CaptureGuardService : Service() {
             val intent = Intent(context.applicationContext, CaptureGuardService::class.java)
             runCatching {
                 ContextCompat.startForegroundService(context.applicationContext, intent)
+            }.onFailure { err ->
+                AccessibilityBlackboxLogger.log(
+                    context,
+                    "GUARD_START_CALL_FAILED",
+                    "${err.javaClass.simpleName}: ${err.message}"
+                )
             }
         }
 

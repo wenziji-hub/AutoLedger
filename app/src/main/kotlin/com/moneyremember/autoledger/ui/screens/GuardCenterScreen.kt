@@ -62,6 +62,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.moneyremember.autoledger.BuildConfig
+import com.moneyremember.autoledger.capture.AccessibilityBlackboxLogger
 import com.moneyremember.autoledger.capture.PermissionGuardHelper
 import com.moneyremember.autoledger.capture.SimulationScenario
 import com.moneyremember.autoledger.shizuku.ShizukuAvailability
@@ -112,6 +113,8 @@ fun GuardCenterScreen(
     var repoInput by remember(settings.githubRepo) { mutableStateOf(settings.githubRepo) }
     var mirrorInput by remember(settings.mirrorProxyPrefix) { mutableStateOf(settings.mirrorProxyPrefix) }
     var showAdvancedUpdateConfig by remember { mutableStateOf(false) }
+    var blackboxReport by remember { mutableStateOf(AccessibilityBlackboxLogger.buildFullDiagnosticReport(context)) }
+    var showBlackboxPreview by remember { mutableStateOf(false) }
     var showShizukuCard by remember(shizukuState.daemonWatchdogRunning) {
         mutableStateOf(shizukuState.daemonWatchdogRunning || shizukuState.availability == ShizukuAvailability.READY)
     }
@@ -589,6 +592,109 @@ fun GuardCenterScreen(
                             .background(MaterialTheme.colorScheme.surfaceVariant)
                             .padding(10.dp)
                     )
+                }
+            }
+        }
+
+        // 2.3 Accessibility Drop Blackbox Diagnostics (Kernel ExitReasons + Live Lifecycle Timeline)
+        item {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "无障碍掉线黑匣子诊断（排查被关原因）",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "记录系统内核真实杀进程原因（ExitReasons）与无障碍断开时间线，划掉后台再打开即可复制发我精准定位",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = {
+                                val report = AccessibilityBlackboxLogger.buildFullDiagnosticReport(context)
+                                blackboxReport = report
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(ClipData.newPlainText("autoledger_a11y_blackbox", report))
+                                viewModel.showToastMessage("已复制完整无障碍掉线黑匣子诊断报告")
+                            },
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
+                        ) {
+                            Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("一键复制诊断报告", fontSize = 12.sp)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                blackboxReport = AccessibilityBlackboxLogger.buildFullDiagnosticReport(context)
+                                showBlackboxPreview = !showBlackboxPreview
+                            },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
+                        ) {
+                            Text(if (showBlackboxPreview) "收起预览" else "查看详情", fontSize = 12.sp)
+                        }
+                    }
+
+                    if (showBlackboxPreview) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End
+                        ) {
+                            TextButton(
+                                onClick = {
+                                    blackboxReport = AccessibilityBlackboxLogger.buildFullDiagnosticReport(context)
+                                    viewModel.showToastMessage("已刷新黑匣子诊断报告")
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                            ) {
+                                Text("刷新", fontSize = 12.sp)
+                            }
+                            TextButton(
+                                onClick = {
+                                    AccessibilityBlackboxLogger.clear(context)
+                                    blackboxReport = AccessibilityBlackboxLogger.buildFullDiagnosticReport(context)
+                                    viewModel.showToastMessage("已清空黑匣子历史轨迹")
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                            ) {
+                                Text("清空轨迹", fontSize = 12.sp, color = ExpenseRed)
+                            }
+                        }
+                        SelectionContainer {
+                            Text(
+                                text = blackboxReport,
+                                fontSize = 11.sp,
+                                lineHeight = 16.sp,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(MaterialTheme.colorScheme.surfaceVariant)
+                                    .padding(10.dp)
+                            )
+                        }
+                    }
                 }
             }
         }

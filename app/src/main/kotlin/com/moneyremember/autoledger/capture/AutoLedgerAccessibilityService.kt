@@ -19,6 +19,7 @@ import com.moneyremember.engine.parser.WeChatScreenLayoutExtractor
 import com.moneyremember.engine.parser.WeChatWalletDetailParser
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 
 /**
  * Full-coverage WeChat 零钱 & multi-platform Accessibility capture engine:
@@ -83,18 +84,37 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
         } else {
             false
         }
-        CaptureGuardService.start(applicationContext)
+        AccessibilityBlackboxLogger.log(
+            applicationContext,
+            "A11Y_CONNECTED",
+            "canScreenshot=${_canTakeScreenshot.value} settingListed=${AccessibilityBlackboxLogger.isA11ySettingListed(applicationContext)}"
+        )
+        // Respect user's foregroundGuardEnabled setting instead of unconditionally launching FGS from background rebind
+        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+            runCatching {
+                val s = AutoLedgerApp.instance.settingsStore.current()
+                if (s.autoCaptureEnabled && s.foregroundGuardEnabled) {
+                    CaptureGuardService.start(applicationContext)
+                }
+            }
+        }
         GuardWatchdogJobService.schedule(applicationContext)
         PaymentNotificationListenerService.ensureBoundOrRevive(applicationContext, forceToggle = false)
     }
 
     override fun onInterrupt() {
+        AccessibilityBlackboxLogger.log(applicationContext, "A11Y_INTERRUPT")
         clearPendingCallbacks()
     }
 
     override fun onUnbind(intent: android.content.Intent?): Boolean {
         _isConnected.value = false
         _canTakeScreenshot.value = false
+        AccessibilityBlackboxLogger.log(
+            applicationContext,
+            "A11Y_UNBIND",
+            "settingStillListed=${AccessibilityBlackboxLogger.isA11ySettingListed(applicationContext)} fgsRunning=${CaptureGuardService.isRunning}"
+        )
         clearPendingCallbacks()
         CaptureGuardService.updateNotificationIfRunning(applicationContext)
         return super.onUnbind(intent)
@@ -104,6 +124,11 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
         super.onDestroy()
         _isConnected.value = false
         _canTakeScreenshot.value = false
+        AccessibilityBlackboxLogger.log(
+            applicationContext,
+            "A11Y_DESTROY",
+            "settingStillListed=${AccessibilityBlackboxLogger.isA11ySettingListed(applicationContext)} fgsRunning=${CaptureGuardService.isRunning}"
+        )
         clearPendingCallbacks()
         kindaOcrHelper.close()
         GuardWatchdogJobService.schedule(applicationContext)
