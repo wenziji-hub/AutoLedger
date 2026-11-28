@@ -327,7 +327,14 @@ object AccessibilityScreenParser {
         clsSimple: String = ""
     ): ParsedTransaction? {
         // Never record when YOU returned someone else's incoming transfer (money never entered your wallet!)
-        if (tokens.any { it.contains("你已退还") || it.contains("已退还给") }) {
+        // IMPORTANT: "已退还给你" means PEER returned YOUR transfer -> MUST NOT be blocked!
+        if (tokens.any {
+                it.contains("你已退还") ||
+                    it.contains("已退还给对方") ||
+                    it.contains("已退还给朋友") ||
+                    it.contains("退还给对方")
+            }
+        ) {
             return null
         }
 
@@ -394,13 +401,25 @@ object AccessibilityScreenParser {
         val hasPaySuccess = tokens.any {
             ocrPaySuccessRegex.matches(it) || it.startsWith("已支付")
         }
-        val hasTransferSent = recipientAcceptedYourTransfer || tokens.any {
+        val isPendingRemittanceDetailRevisit = clsSimple.contains("remittance") &&
+            clsSimple.contains("detail") &&
+            !recipientAcceptedYourTransfer &&
+            !hasPaySuccess &&
+            tokens.any {
+                it.contains("待对方收款") ||
+                    it.contains("待朋友确认收款") ||
+                    it.contains("重发转账消息") ||
+                    it.contains("1天内对方未收款") ||
+                    it.contains("24小时内对方未收款") ||
+                    pendingRecipientRegex.matches(it)
+            }
+        val hasTransferSent = !isPendingRemittanceDetailRevisit && (recipientAcceptedYourTransfer || tokens.any {
             it == "转账成功" ||
                 it == "待对方收款" ||
                 it.contains("已发起转账") ||
                 it.contains("待朋友确认收款") ||
                 pendingRecipientRegex.matches(it)
-        }
+        })
         val hasRefundMarker = tokens.any {
             it.contains("已全额退款") ||
                 it.contains("已退款") ||
@@ -408,13 +427,34 @@ object AccessibilityScreenParser {
                 it.contains("已退回零钱") ||
                 it.contains("退回零钱") ||
                 it.contains("已退回支付账户") ||
+                it.contains("已退回原支付方式") ||
+                it.contains("已退回你的零钱") ||
+                it.contains("资金已退回") ||
+                it.contains("原路退回") ||
+                it.contains("原路退还") ||
+                it.contains("已退还至") ||
+                it.contains("已退还到") ||
+                it.contains("退还至零钱") ||
+                it.contains("退还到零钱") ||
+                it.contains("退还至原支付") ||
+                it.contains("退还到原支付") ||
+                it.contains("已退还给你") ||
+                it.contains("资金已退还") ||
+                it.contains("退还了你的") ||
                 it.contains("对方已退还") ||
                 it.contains("朋友已退还") ||
                 it.contains("已被退还") ||
                 it.contains("过期退还") ||
+                it.contains("过期已退还") ||
                 it.contains("24小时未收款，已退还") ||
                 isNamedOtherRefunded(it) ||
-                (it == "已退还" && tokens.any { t -> t.contains("退还时间") || t.contains("退回") })
+                ((it == "已退还" || it.startsWith("已退还")) && (
+                    clsSimple.contains("remittance") ||
+                        tokens.any { t ->
+                            t.contains("退还时间") || t.contains("退回") || t.contains("零钱") ||
+                                t.contains("查看详情") || t.contains("账单详情") || t.contains("转账时间")
+                        }
+                    ))
         }
         val isQrCollectScreen = clsSimple == "collectmainui" ||
             tokens.any { t -> t.contains("二维码收款") || t.contains("收款助手") || t.contains("个人收钱") || t.contains("扫一扫向我付钱") }

@@ -133,7 +133,14 @@ class WeChatChatTransferTracker(
         if (!combined.contains("转账")) return null
 
         // Never arm if notification explicitly indicates YOU returned someone else's transfer
-        if (combined.contains("你已退还") || combined.contains("已退还给")) return null
+        // IMPORTANT: "已退还给你" means PEER returned YOUR transfer -> MUST NOT be blocked!
+        if (combined.contains("你已退还") ||
+            combined.contains("已退还给对方") ||
+            combined.contains("已退还给朋友") ||
+            combined.contains("退还给对方")
+        ) {
+            return null
+        }
 
         val expectedType = when {
             combined.contains("已退还") ||
@@ -246,6 +253,49 @@ class WeChatChatTransferTracker(
         recentEmittedAtByKey[dedupKey] = timestampMillis
     }
 
+    /**
+     * Checks whether a RemittanceDetailUI "孙奇远已收款" EXPENSE was ALREADY recorded when the user
+     * originally sent the transfer (via UIPageFragmentActivity or chat Rule E), preventing duplicate
+     * identical outgoing expenses when tapping the transfer bubble later.
+     */
+    @Synchronized
+    fun consumeExternalOutgoingTransferIfAlreadyRecorded(
+        peer: String,
+        amountCents: Long,
+        timestampMillis: Long
+    ): Boolean {
+        if (amountCents <= 0L) return false
+        pruneExpired(timestampMillis)
+        val cleanPeer = peer.trim().removeSuffix("头像")
+        val normalizedPeer = if (cleanPeer in GENERIC_PEER_NAMES) "" else cleanPeer
+        val consumedPending = consumeRecordedOutgoingTransfer(normalizedPeer, amountCents)
+        if (consumedPending) {
+            markCooldownSuppressed(normalizedPeer, amountCents, TransactionType.EXPENSE, timestampMillis)
+            return true
+        }
+        val key = "${normalizedPeer.ifBlank { UNKNOWN_PEER }}|$amountCents|${TransactionType.EXPENSE.name}"
+        val lastAt = recentEmittedAtByKey[key]
+        if (lastAt != null && abs(timestampMillis - lastAt) <= EXTERNAL_DETAIL_DEDUP_MS) {
+            return true
+        }
+        return false
+    }
+
+    /**
+     * Called when an external screen (e.g., first-tap RemittanceDetailUI "已退还") already captured a
+     * peer transfer REFUND so returning to the chat room won't emit a duplicate REFUND.
+     */
+    @Synchronized
+    fun markExternalRefundRecorded(peer: String, amountCents: Long, timestampMillis: Long) {
+        if (amountCents <= 0L) return
+        pruneExpired(timestampMillis)
+        val cleanPeer = peer.trim().removeSuffix("头像")
+        val normalizedPeer = if (cleanPeer in GENERIC_PEER_NAMES) "" else cleanPeer
+        consumeRecordedOutgoingTransfer(normalizedPeer, amountCents)
+        consumeMatchingTrigger(normalizedPeer, TransactionType.REFUND)
+        markCooldownSuppressed(normalizedPeer, amountCents, TransactionType.REFUND, timestampMillis)
+    }
+
     @Synchronized
     fun markRemittancePageVisited(timestampMillis: Long, clickedInside: Boolean = false) {
         lastRemittanceVisitMillis = timestampMillis
@@ -301,7 +351,7 @@ class WeChatChatTransferTracker(
                     val alreadyRecordedJustNow = recentRecordedOutgoingTransfers.any {
                         it.amountCents == lastBubble.amountCents &&
                             (it.peerName.isBlank() || resolvedPeer.isBlank() || peersCompatible(it.peerName, resolvedPeer)) &&
-                            abs(now - it.recordedAtMillis) <= 45_000L
+                            abs(now - it.recordedAtMillis) <= 300_000L
                     }
                     if (!alreadyRecordedJustNow) {
                         val accountHint = matchingDraft?.accountHint
@@ -431,6 +481,34 @@ class WeChatChatTransferTracker(
                             consumeRecordedOutgoingTransfer(resolvedPeer, amt)
                             consumeMatchingTrigger(resolvedPeer, TransactionType.REFUND)
                         }
+                    }
+                }
+            }
+
+            // F4: Re-entering chat room (even with prev == null or no notification!) where a known pending
+            // outgoing transfer we recorded earlier is now refunded at the bottom of the chat -> instant REFUND!
+            if (emitted.isEmpty() && recentRecordedOutgoingTransfers.isNotEmpty()) {
+                val candidateRefund = sortedBubbles
+                    .takeLast(2)
+                    .lastOrNull { bubble ->
+                        bubble.isRefundedOrExpired() &&
+                            !isStaleTimeDivider(bubble.timeDividerAbove, now, NOTIF_DIVIDER_MAX_AGE_MS) &&
+                            isNearBottom(bubble, sortedBubbles, snapshot.screenHeightPx) &&
+                            isPeerReturnedYourTransferBubble(bubble, sortedBubbles) &&
+                            hasMatchingRecordedOutgoingTransfer(resolvedPeer, bubble.amountCents)
+                    }
+                if (candidateRefund != null) {
+                    tryBuildMatch(
+                        peer = resolvedPeer,
+                        amountCents = candidateRefund.amountCents,
+                        type = TransactionType.REFUND,
+                        now = now,
+                        reason = "已知发出转账+聊天窗底部已退还气泡即时捕获(退款)",
+                        customNote = "微信好友转账退还"
+                    )?.let { match ->
+                        emitted.add(match)
+                        consumeRecordedOutgoingTransfer(resolvedPeer, candidateRefund.amountCents)
+                        consumeMatchingTrigger(resolvedPeer, TransactionType.REFUND)
                     }
                 }
             }
@@ -735,6 +813,13 @@ class WeChatChatTransferTracker(
         recentEmittedAtByKey[dedupKey] = now
     }
 
+    private fun hasMatchingRecordedOutgoingTransfer(peer: String, amountCents: Long): Boolean {
+        return recentRecordedOutgoingTransfers.any {
+            it.amountCents == amountCents &&
+                (it.peerName.isBlank() || peer.isBlank() || peersCompatible(it.peerName, peer))
+        }
+    }
+
     private fun consumeRecordedOutgoingTransfer(peer: String, amountCents: Long): Boolean {
         val idx = recentRecordedOutgoingTransfers.indexOfLast {
             it.amountCents == amountCents &&
@@ -911,6 +996,7 @@ class WeChatChatTransferTracker(
         private const val LIVE_DIVIDER_MAX_AGE_MS = 30 * 60 * 1000L
         private const val NOTIF_DIVIDER_MAX_AGE_MS = 45 * 60 * 1000L
         private const val DUPLICATE_EMIT_COOLDOWN_MS = 8_000L
+        private const val EXTERNAL_DETAIL_DEDUP_MS = 300_000L
 
         private val GENERIC_PEER_NAMES = setOf(
             "微信转账", "微信支付", "微信收款", "微信转账收款", "微信转账退还", "微信好友转账", "对方", "朋友"

@@ -340,6 +340,23 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun deleteTransactionsBatch(ids: Set<Long>) {
+        if (ids.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val count = repository.deleteTransactionsBatch(ids)
+            CaptureGuardService.refreshNotification(getApplication())
+            _statusBanner.value = "已批量删除 $count 笔账单"
+        }
+    }
+
+    fun updateCategoryBatch(ids: Set<Long>, category: String) {
+        if (ids.isEmpty() || category.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val count = repository.updateCategoryBatch(ids, category)
+            _statusBanner.value = "已将 $count 笔账单归类为「$category」"
+        }
+    }
+
     fun updateAccountBalance(accountId: Long, balanceCents: Long) {
         viewModelScope.launch(Dispatchers.IO) {
             repository.updateAccountBalance(accountId, balanceCents)

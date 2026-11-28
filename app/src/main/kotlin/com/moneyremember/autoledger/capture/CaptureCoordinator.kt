@@ -350,6 +350,12 @@ class CaptureCoordinator(
             }
 
             val parsed = enrichWeChatPaymentResult(rawParsed, event.screenTexts, activeChatPeer, event.timestampMillis, customRules)
+            if (shouldSuppressAlreadyRecordedRemittanceDetail(event.className, parsed, event.screenTexts, event.timestampMillis)) {
+                return@launch
+            }
+            if (parsed.platform == PaymentPlatform.WECHAT && parsed.type == TransactionType.REFUND) {
+                weChatChatTracker.markExternalRefundRecorded(parsed.merchant, parsed.amountCents, event.timestampMillis)
+            }
             handleParsedTransaction(
                 parsed = parsed,
                 packageOrSender = event.packageName,
@@ -431,6 +437,12 @@ class CaptureCoordinator(
 
             onCaptured()
             val parsed = enrichWeChatPaymentResult(rawParsed, ocrLines, activeChatPeer, timestampMillis, customRules)
+            if (shouldSuppressAlreadyRecordedRemittanceDetail(activityClass, parsed, ocrLines, timestampMillis)) {
+                return@launch
+            }
+            if (parsed.platform == PaymentPlatform.WECHAT && parsed.type == TransactionType.REFUND) {
+                weChatChatTracker.markExternalRefundRecorded(parsed.merchant, parsed.amountCents, timestampMillis)
+            }
             val clsShort = activityClass.substringAfterLast('.').ifBlank { activityClass }
             handleParsedTransaction(
                 parsed = parsed,
@@ -490,6 +502,28 @@ class CaptureCoordinator(
                 overlayTimeoutSeconds = settings.overlayTimeoutSeconds
             )
         }
+    }
+
+    private fun shouldSuppressAlreadyRecordedRemittanceDetail(
+        activityClass: String,
+        parsed: ParsedTransaction,
+        screenTexts: List<String>,
+        timestampMillis: Long
+    ): Boolean {
+        if (parsed.platform != PaymentPlatform.WECHAT || parsed.type != TransactionType.EXPENSE) return false
+        val clsSimple = activityClass.substringAfterLast('.').lowercase()
+        val isRemittanceDetail = clsSimple.contains("remittance") && clsSimple.contains("detail")
+        if (!isRemittanceDetail) return false
+        val joined = screenTexts.joinToString(" ")
+        val isPaySuccess = joined.contains("支付成功") || joined.contains("付款成功")
+        if (isPaySuccess) return false
+        // Re-opening a transfer detail screen ("孙奇远已收款") for an outgoing transfer we already recorded
+        // when sent must NEVER insert a duplicate identical expense!
+        return weChatChatTracker.consumeExternalOutgoingTransferIfAlreadyRecorded(
+            peer = parsed.merchant,
+            amountCents = parsed.amountCents,
+            timestampMillis = timestampMillis
+        )
     }
 
     private fun enrichWeChatPaymentResult(

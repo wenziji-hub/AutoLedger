@@ -1,16 +1,21 @@
 package com.moneyremember.autoledger.ui.components
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
@@ -28,6 +33,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -48,9 +54,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
@@ -61,6 +70,7 @@ import com.moneyremember.autoledger.data.db.TransactionEntity
 import com.moneyremember.autoledger.ui.theme.ExpenseRed
 import com.moneyremember.autoledger.ui.theme.IncomeGreen
 import com.moneyremember.autoledger.ui.theme.RefundBlue
+import com.moneyremember.autoledger.ui.theme.TealPrimary
 import com.moneyremember.autoledger.ui.theme.TransferIndigo
 import com.moneyremember.engine.model.MoneyFormat
 import com.moneyremember.engine.model.TransactionType
@@ -87,7 +97,162 @@ fun categoryColor(category: String): Color = when (category) {
     "收款转账" -> Color(0xFF059669)
     "退款返现" -> Color(0xFF0284C7)
     "内部转账", "信用还款" -> Color(0xFF4F46E5)
-    else -> Color(0xFF64748B)
+    else -> Color(0xFF2A9D8F)
+}
+
+enum class MetallicCardTone {
+    EMERALD_TITANIUM,
+    OBSIDIAN_TITANIUM
+}
+
+/**
+ * Brushed-metal hero card with diagonal specular sheen, micro-brushed titanium grain,
+ * radial edge reflection, and chamfered metallic bevel border.
+ */
+@Composable
+fun MetallicHeroCard(
+    tone: MetallicCardTone,
+    modifier: Modifier = Modifier,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    val cardShape = RoundedCornerShape(22.dp)
+    val baseStops = when (tone) {
+        MetallicCardTone.EMERALD_TITANIUM -> arrayOf(
+            0.00f to Color(0xFF073A35),
+            0.26f to Color(0xFF0E6158),
+            0.50f to Color(0xFF1A9283),
+            0.74f to Color(0xFF0C564E),
+            1.00f to Color(0xFF062E2A)
+        )
+        MetallicCardTone.OBSIDIAN_TITANIUM -> arrayOf(
+            0.00f to Color(0xFF0E131B),
+            0.25f to Color(0xFF212B3B),
+            0.49f to Color(0xFF3D4B61),
+            0.73f to Color(0xFF1B2330),
+            1.00f to Color(0xFF0B0F17)
+        )
+    }
+    val borderBrush = when (tone) {
+        MetallicCardTone.EMERALD_TITANIUM -> Brush.linearGradient(
+            colors = listOf(
+                Color(0x99CCFBF1),
+                Color(0x24FFFFFF),
+                Color(0x555EEAD4)
+            )
+        )
+        MetallicCardTone.OBSIDIAN_TITANIUM -> Brush.linearGradient(
+            colors = listOf(
+                Color(0xB3E2E8F0),
+                Color(0x22FFFFFF),
+                Color(0x6694A3B8)
+            )
+        )
+    }
+    val shadowColor = when (tone) {
+        MetallicCardTone.EMERALD_TITANIUM -> Color(0xFF0D6E64).copy(alpha = 0.28f)
+        MetallicCardTone.OBSIDIAN_TITANIUM -> Color(0xFF0F172A).copy(alpha = 0.36f)
+    }
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .shadow(
+                elevation = 10.dp,
+                shape = cardShape,
+                ambientColor = shadowColor,
+                spotColor = shadowColor
+            )
+            .clip(cardShape)
+            .background(Brush.linearGradient(colorStops = baseStops))
+            .border(width = 1.2.dp, brush = borderBrush, shape = cardShape)
+    ) {
+        Canvas(modifier = Modifier.matchParentSize()) {
+            val w = size.width
+            val h = size.height
+
+            // 1. Primary diagonal metallic specular reflection band
+            val sheenAlphaPeak = if (tone == MetallicCardTone.OBSIDIAN_TITANIUM) 0.22f else 0.16f
+            val sheenTint = if (tone == MetallicCardTone.OBSIDIAN_TITANIUM) Color(0xFFE2E8F0) else Color(0xFFCCFBF1)
+            drawRect(
+                brush = Brush.linearGradient(
+                    colorStops = arrayOf(
+                        0.00f to Color.Transparent,
+                        0.32f to Color.Transparent,
+                        0.48f to sheenTint.copy(alpha = sheenAlphaPeak),
+                        0.55f to Color.White.copy(alpha = sheenAlphaPeak * 0.72f),
+                        0.70f to Color.Transparent,
+                        1.00f to Color.Transparent
+                    ),
+                    start = Offset(0f, 0f),
+                    end = Offset(w, h)
+                )
+            )
+
+            // 2. Top-right cool metallic catch-light & bottom-left subtle counter-reflection
+            val topRightGlow = if (tone == MetallicCardTone.OBSIDIAN_TITANIUM) {
+                Color(0x30CBD5E1)
+            } else {
+                Color(0x2EA7F3D0)
+            }
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(topRightGlow, Color.Transparent),
+                    center = Offset(w * 0.86f, h * 0.12f),
+                    radius = w * 0.56f
+                ),
+                radius = w * 0.56f,
+                center = Offset(w * 0.86f, h * 0.12f)
+            )
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(sheenTint.copy(alpha = 0.11f), Color.Transparent),
+                    center = Offset(w * 0.12f, h * 0.92f),
+                    radius = w * 0.48f
+                ),
+                radius = w * 0.48f,
+                center = Offset(w * 0.12f, h * 0.92f)
+            )
+
+            // 3. Ultra-fine horizontal micro-brushed titanium hairline texture
+            val stepPx = 2.6.dp.toPx().coerceAtLeast(3f)
+            val strokePx = 0.6.dp.toPx()
+            val lightLine = Color.White.copy(alpha = if (tone == MetallicCardTone.OBSIDIAN_TITANIUM) 0.036f else 0.028f)
+            val darkLine = Color.Black.copy(alpha = 0.045f)
+            var y = 0f
+            var rowIdx = 0
+            while (y < h) {
+                drawLine(
+                    color = if (rowIdx % 2 == 0) lightLine else darkLine,
+                    start = Offset(0f, y),
+                    end = Offset(w, y),
+                    strokeWidth = strokePx
+                )
+                y += stepPx
+                rowIdx++
+            }
+
+            // 4. Crisp machined top inner hairline gleam
+            drawLine(
+                brush = Brush.horizontalGradient(
+                    colors = listOf(
+                        Color.Transparent,
+                        Color.White.copy(alpha = if (tone == MetallicCardTone.OBSIDIAN_TITANIUM) 0.40f else 0.32f),
+                        Color.Transparent
+                    )
+                ),
+                start = Offset(w * 0.08f, 1.5.dp.toPx()),
+                end = Offset(w * 0.92f, 1.5.dp.toPx()),
+                strokeWidth = 1.dp.toPx()
+            )
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(20.dp),
+            content = content
+        )
+    }
 }
 
 data class DockDestination(
@@ -239,11 +404,16 @@ fun FloatingPillDock(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun TransactionRowItem(
     tx: TransactionEntity,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null,
+    selectionMode: Boolean = false,
+    selected: Boolean = false
 ) {
+    val haptics = LocalHapticFeedback.current
     val txType = tx.txType()
     val accent = categoryColor(tx.category)
     val amountColor = when (txType) {
@@ -262,14 +432,33 @@ fun TransactionRowItem(
         .format(timeFormatter)
 
     val sourceTag = tx.sourceSet().joinToString("+") { it.label }
+    val rowBg by animateColorAsState(
+        targetValue = if (selectionMode && selected) {
+            TealPrimary.copy(alpha = 0.08f)
+        } else {
+            MaterialTheme.colorScheme.surface
+        },
+        animationSpec = tween(160),
+        label = "tx_row_bg"
+    )
 
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick),
-        color = MaterialTheme.colorScheme.surface,
+            .clip(RoundedCornerShape(14.dp))
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = {
+                    if (onLongClick != null) {
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onLongClick()
+                    }
+                }
+            ),
+        color = rowBg,
         shape = RoundedCornerShape(14.dp),
-        tonalElevation = 1.dp
+        border = if (selectionMode && selected) BorderStroke(1.2.dp, TealPrimary.copy(alpha = 0.7f)) else null,
+        tonalElevation = if (selectionMode && selected) 0.dp else 1.dp
     ) {
         Row(
             modifier = Modifier
@@ -277,6 +466,33 @@ fun TransactionRowItem(
                 .padding(horizontal = 14.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            AnimatedVisibility(visible = selectionMode) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier
+                            .size(22.dp)
+                            .clip(CircleShape)
+                            .background(if (selected) TealPrimary else Color.Transparent)
+                            .border(
+                                width = 1.6.dp,
+                                color = if (selected) TealPrimary else MaterialTheme.colorScheme.outline,
+                                shape = CircleShape
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (selected) {
+                            Icon(
+                                imageVector = Icons.Rounded.Check,
+                                contentDescription = "已选中",
+                                tint = Color.White,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.width(10.dp))
+                }
+            }
+
             Box(
                 modifier = Modifier
                     .size(40.dp)

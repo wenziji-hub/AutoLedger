@@ -773,7 +773,7 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
 
     private fun isStrictRemittanceDetailActivity(className: String): Boolean {
         val simple = className.substringAfterLast('.').lowercase()
-        return simple == "remittancedetailui" ||
+        return (simple.contains("remittance") && simple.contains("detail")) ||
             simple == "remittanceresultui" ||
             simple == "remittanceresultnewui"
     }
@@ -783,7 +783,7 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
         return simple == "uipagefragmentactivity" ||
             simple == "walletorderinfonewui" ||
             simple == "walletorderinfoui" ||
-            simple == "remittancedetailui" ||
+            (simple.contains("remittance") && simple.contains("detail")) ||
             simple == "remittanceresultnewui" ||
             simple == "remittanceresultui" ||
             simple == "remittancebusiresultui" ||

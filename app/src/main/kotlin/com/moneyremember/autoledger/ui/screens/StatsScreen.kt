@@ -1,10 +1,20 @@
 package com.moneyremember.autoledger.ui.screens
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -28,8 +38,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -38,20 +50,30 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.moneyremember.autoledger.ui.components.categoryColor
+import com.moneyremember.autoledger.ui.theme.TealBright
 import com.moneyremember.autoledger.ui.theme.TealPrimary
 import com.moneyremember.autoledger.ui.viewmodel.LedgerViewModel
 import com.moneyremember.engine.model.MoneyFormat
+import kotlin.math.PI
+import kotlin.math.atan2
+import kotlin.math.hypot
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun StatsScreen(viewModel: LedgerViewModel) {
     val selectedMonth by viewModel.selectedMonth.collectAsState()
@@ -61,10 +83,27 @@ fun StatsScreen(viewModel: LedgerViewModel) {
     val monthExpense by viewModel.monthExpenseCents.collectAsState()
     val monthIncome by viewModel.monthIncomeCents.collectAsState()
 
+    val isDark = isSystemInDarkTheme()
     var showExpense by remember { mutableStateOf(true) }
+    var selectedCategory by remember(showExpense, selectedMonth) { mutableStateOf<String?>(null) }
+
     val activeSummary = if (showExpense) expenseSummary else incomeSummary
     val activeTotal = if (showExpense) monthExpense else monthIncome
+    val activeCount = remember(activeSummary) { activeSummary.sumOf { it.count } }
+    val selectedRow = remember(activeSummary, selectedCategory) {
+        activeSummary.firstOrNull { it.category == selectedCategory }
+    }
     val dailyExpenses = remember(monthTransactions) { viewModel.dailyExpenseMap(monthTransactions) }
+
+    // Smooth ease-out entrance sweep animation
+    val sweepProgress = remember { Animatable(0f) }
+    LaunchedEffect(showExpense, selectedMonth, activeTotal) {
+        sweepProgress.snapTo(0f)
+        sweepProgress.animateTo(
+            targetValue = 1f,
+            animationSpec = tween(durationMillis = 620, easing = FastOutSlowInEasing)
+        )
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -99,11 +138,13 @@ fun StatsScreen(viewModel: LedgerViewModel) {
             }
         }
 
+        // Crafted Interactive Sculpted Donut Chart Card
         item {
             Card(
                 modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(20.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                shape = RoundedCornerShape(22.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
             ) {
                 Column(
                     modifier = Modifier
@@ -111,63 +152,274 @@ fun StatsScreen(viewModel: LedgerViewModel) {
                         .padding(18.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    Text(
-                        text = if (showExpense) "分类支出占比" else "分类收入占比",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.align(Alignment.Start)
-                    )
-                    Spacer(modifier = Modifier.height(16.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (showExpense) "分类支出占比" else "分类收入占比",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                        if (activeSummary.isNotEmpty()) {
+                            Text(
+                                text = if (selectedRow != null) "点中心查看总计" else "点击扇区查看明细",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    val trackColor = if (isDark) Color(0xFF1E293B) else Color(0xFFF1F5F9)
+                    val dialSurface = if (isDark) Color(0xFF111827) else Color(0xFFFFFFFF)
+                    val dialBorder = if (isDark) Color(0xFF283548) else Color(0xFFE2E8F0)
 
                     Box(
-                        modifier = Modifier.size(190.dp),
+                        modifier = Modifier.size(220.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        Canvas(modifier = Modifier.size(180.dp)) {
-                            val strokeWidth = 26.dp.toPx()
-                            val diameter = size.minDimension - strokeWidth
-                            val topLeft = Offset(strokeWidth / 2f, strokeWidth / 2f)
+                        Canvas(
+                            modifier = Modifier
+                                .size(214.dp)
+                                .pointerInput(activeSummary, activeTotal) {
+                                    detectTapGestures { tap ->
+                                        if (activeTotal <= 0L || activeSummary.isEmpty()) return@detectTapGestures
+                                        val cx = size.width / 2f
+                                        val cy = size.height / 2f
+                                        val dx = tap.x - cx
+                                        val dy = tap.y - cy
+                                        val dist = hypot(dx, dy)
+                                        val innerR = size.width * 0.27f
+                                        val outerR = size.width * 0.50f
+                                        if (dist < innerR) {
+                                            selectedCategory = null
+                                            return@detectTapGestures
+                                        }
+                                        if (dist <= outerR) {
+                                            var deg = (atan2(dy.toDouble(), dx.toDouble()) * 180.0 / PI).toFloat() + 90f
+                                            if (deg < 0f) deg += 360f
+                                            var cursor = 0f
+                                            for (row in activeSummary) {
+                                                val sliceSweep = (row.totalCents.toFloat() / activeTotal.toFloat()) * 360f
+                                                if (deg >= cursor && deg <= cursor + sliceSweep) {
+                                                    selectedCategory = if (selectedCategory == row.category) null else row.category
+                                                    break
+                                                }
+                                                cursor += sliceSweep
+                                            }
+                                        }
+                                    }
+                                }
+                        ) {
+                            val baseStroke = 26.dp.toPx()
+                            val selectedStroke = 32.dp.toPx()
+                            val outerInset = selectedStroke / 2f + 5.dp.toPx()
+                            val diameter = size.minDimension - outerInset * 2f
+                            val topLeft = Offset(outerInset, outerInset)
                             val arcSize = Size(diameter, diameter)
 
-                            if (activeTotal <= 0L || activeSummary.isEmpty()) {
-                                drawArc(
-                                    color = Color(0xFFE2E8F0),
-                                    startAngle = 0f,
-                                    sweepAngle = 360f,
-                                    useCenter = false,
-                                    topLeft = topLeft,
-                                    size = arcSize,
-                                    style = Stroke(width = strokeWidth)
-                                )
-                            } else {
+                            // Soft architectural base track ring
+                            drawArc(
+                                color = trackColor,
+                                startAngle = 0f,
+                                sweepAngle = 360f,
+                                useCenter = false,
+                                topLeft = topLeft,
+                                size = arcSize,
+                                style = Stroke(width = baseStroke)
+                            )
+
+                            if (activeTotal > 0L && activeSummary.isNotEmpty()) {
+                                val progress = sweepProgress.value
+                                val gapDeg = if (activeSummary.size > 1) 2.6f else 0f
                                 var startAngle = -90f
+
                                 activeSummary.forEach { row ->
-                                    val sweep = (row.totalCents.toFloat() / activeTotal.toFloat()) * 360f
-                                    drawArc(
-                                        color = categoryColor(row.category),
-                                        startAngle = startAngle,
-                                        sweepAngle = (sweep - 1.5f).coerceAtLeast(1f),
-                                        useCenter = false,
-                                        topLeft = topLeft,
-                                        size = arcSize,
-                                        style = Stroke(width = strokeWidth, cap = StrokeCap.Butt)
-                                    )
-                                    startAngle += sweep
+                                    val rawSweep = (row.totalCents.toFloat() / activeTotal.toFloat()) * 360f
+                                    val animatedSweep = rawSweep * progress
+                                    val drawSweep = (animatedSweep - gapDeg).coerceAtLeast(if (animatedSweep > 0.5f) 1.2f else 0f)
+                                    val sliceColor = categoryColor(row.category)
+                                    val isSelected = selectedCategory == row.category
+                                    val hasAnySelection = selectedCategory != null
+                                    val sliceAlpha = when {
+                                        isSelected -> 1f
+                                        hasAnySelection -> 0.34f
+                                        else -> 0.96f
+                                    }
+
+                                    if (drawSweep > 0f) {
+                                        // Ambient halo glow behind focused slice
+                                        if (isSelected) {
+                                            drawArc(
+                                                color = sliceColor.copy(alpha = 0.22f),
+                                                startAngle = startAngle + gapDeg / 2f,
+                                                sweepAngle = drawSweep,
+                                                useCenter = false,
+                                                topLeft = topLeft,
+                                                size = arcSize,
+                                                style = Stroke(width = selectedStroke + 10.dp.toPx(), cap = StrokeCap.Butt)
+                                            )
+                                        }
+
+                                        val currentStroke = if (isSelected) selectedStroke else baseStroke
+                                        drawArc(
+                                            color = sliceColor.copy(alpha = sliceAlpha),
+                                            startAngle = startAngle + gapDeg / 2f,
+                                            sweepAngle = drawSweep,
+                                            useCenter = false,
+                                            topLeft = topLeft,
+                                            size = arcSize,
+                                            style = Stroke(width = currentStroke, cap = StrokeCap.Butt)
+                                        )
+
+                                        // Subtle metallic highlight rim along the outer edge of each arc
+                                        val rimInset = outerInset - currentStroke / 2f + 2.dp.toPx()
+                                        val rimDiameter = size.minDimension - rimInset * 2f
+                                        if (rimDiameter > 20f) {
+                                            drawArc(
+                                                color = Color.White.copy(alpha = if (isSelected) 0.32f else 0.16f),
+                                                startAngle = startAngle + gapDeg / 2f,
+                                                sweepAngle = drawSweep,
+                                                useCenter = false,
+                                                topLeft = Offset(rimInset, rimInset),
+                                                size = Size(rimDiameter, rimDiameter),
+                                                style = Stroke(width = 1.6.dp.toPx(), cap = StrokeCap.Butt)
+                                            )
+                                        }
+                                    }
+                                    startAngle += rawSweep
                                 }
                             }
                         }
 
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(
-                                text = if (showExpense) "总支出" else "总收入",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Text(
-                                text = MoneyFormat.formatYuan(activeTotal),
-                                style = MaterialTheme.typography.titleLarge.copy(fontFeatureSettings = "tnum"),
-                                fontWeight = FontWeight.Bold
-                            )
+                        // Sculpted inner floating dial
+                        Box(
+                            modifier = Modifier
+                                .size(124.dp)
+                                .shadow(
+                                    elevation = 4.dp,
+                                    shape = CircleShape,
+                                    ambientColor = Color(0xFF0F766E).copy(alpha = 0.12f),
+                                    spotColor = Color(0xFF0F766E).copy(alpha = 0.12f)
+                                )
+                                .clip(CircleShape)
+                                .background(dialSurface)
+                                .border(1.dp, dialBorder, CircleShape)
+                                .clickable { selectedCategory = null },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier.padding(horizontal = 8.dp)
+                            ) {
+                                if (selectedRow != null) {
+                                    val ratioPct = if (activeTotal > 0) (selectedRow.totalCents * 100.0 / activeTotal) else 0.0
+                                    val accent = categoryColor(selectedRow.category)
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(7.dp)
+                                                .clip(CircleShape)
+                                                .background(accent)
+                                        )
+                                        Text(
+                                            text = selectedRow.category,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = accent,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.height(3.dp))
+                                    Text(
+                                        text = MoneyFormat.formatYuan(selectedRow.totalCents),
+                                        fontSize = 18.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        style = MaterialTheme.typography.titleLarge.copy(fontFeatureSettings = "tnum"),
+                                        maxLines = 1
+                                    )
+                                    Spacer(modifier = Modifier.height(2.dp))
+                                    Text(
+                                        text = "${"%.1f".format(ratioPct)}% · ${selectedRow.count}笔",
+                                        fontSize = 10.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                } else {
+                                    Text(
+                                        text = if (showExpense) "本月总支出" else "本月总收入",
+                                        fontSize = 11.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Spacer(modifier = Modifier.height(3.dp))
+                                    Text(
+                                        text = MoneyFormat.formatYuan(activeTotal),
+                                        fontSize = 19.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        style = MaterialTheme.typography.titleLarge.copy(fontFeatureSettings = "tnum"),
+                                        maxLines = 1
+                                    )
+                                    Spacer(modifier = Modifier.height(2.dp))
+                                    Text(
+                                        text = "共 ${activeCount} 笔",
+                                        fontSize = 10.sp,
+                                        color = TealPrimary,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Interactive Category Legend Pills
+                    if (activeSummary.isNotEmpty() && activeTotal > 0L) {
+                        Spacer(modifier = Modifier.height(14.dp))
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            activeSummary.take(8).forEach { row ->
+                                val pct = ((row.totalCents * 100.0) / activeTotal).toInt()
+                                val color = categoryColor(row.category)
+                                val isSelected = selectedCategory == row.category
+                                Surface(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(20.dp))
+                                        .clickable {
+                                            selectedCategory = if (isSelected) null else row.category
+                                        },
+                                    shape = RoundedCornerShape(20.dp),
+                                    color = if (isSelected) color.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                                    border = if (isSelected) BorderStroke(1.dp, color.copy(alpha = 0.7f)) else null
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(8.dp)
+                                                .clip(CircleShape)
+                                                .background(color)
+                                        )
+                                        Text(
+                                            text = "${row.category} ${pct}%",
+                                            fontSize = 11.sp,
+                                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                            color = if (isSelected) color else MaterialTheme.colorScheme.onSurface
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -182,7 +434,8 @@ fun StatsScreen(viewModel: LedgerViewModel) {
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(20.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
                 ) {
                     Column(
                         modifier = Modifier
@@ -191,7 +444,8 @@ fun StatsScreen(viewModel: LedgerViewModel) {
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
                                 text = "每日消费趋势",
@@ -201,32 +455,56 @@ fun StatsScreen(viewModel: LedgerViewModel) {
                             Text(
                                 text = "单日最高 ${MoneyFormat.formatYuan(dailyExpenses.values.maxOrNull() ?: 0L)}",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                color = TealPrimary,
+                                fontWeight = FontWeight.Medium
                             )
                         }
                         Spacer(modifier = Modifier.height(14.dp))
+                        val guideColor = if (isDark) Color(0xFF1E293B) else Color(0xFFE2E8F0)
                         Canvas(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(110.dp)
+                                .height(114.dp)
                         ) {
+                            val dashEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 8f), 0f)
+                            drawLine(
+                                color = guideColor,
+                                start = Offset(0f, size.height * 0.5f),
+                                end = Offset(size.width, size.height * 0.5f),
+                                strokeWidth = 1.dp.toPx(),
+                                pathEffect = dashEffect
+                            )
+
                             val slotWidth = size.width / daysInMonth
-                            val barWidth = (slotWidth * 0.62f).coerceAtLeast(3.dp.toPx())
+                            val barWidth = (slotWidth * 0.60f).coerceAtLeast(3.5.dp.toPx())
                             for (day in 1..daysInMonth) {
                                 val cents = dailyExpenses[day] ?: 0L
                                 val ratio = (cents.toFloat() / maxDayCents.toFloat()).coerceIn(0f, 1f)
                                 val barHeight = if (cents > 0) {
-                                    (size.height * ratio).coerceAtLeast(4.dp.toPx())
+                                    (size.height * ratio).coerceAtLeast(6.dp.toPx())
                                 } else {
-                                    2.dp.toPx()
+                                    2.5.dp.toPx()
                                 }
                                 val left = (day - 1) * slotWidth + (slotWidth - barWidth) / 2f
-                                drawRoundRect(
-                                    color = if (cents > 0) TealPrimary else Color(0xFFE2E8F0),
-                                    topLeft = Offset(left, size.height - barHeight),
-                                    size = Size(barWidth, barHeight),
-                                    cornerRadius = CornerRadius(4f, 4f)
-                                )
+                                if (cents > 0) {
+                                    drawRoundRect(
+                                        brush = Brush.verticalGradient(
+                                            colors = listOf(TealBright, TealPrimary),
+                                            startY = size.height - barHeight,
+                                            endY = size.height
+                                        ),
+                                        topLeft = Offset(left, size.height - barHeight),
+                                        size = Size(barWidth, barHeight),
+                                        cornerRadius = CornerRadius(6f, 6f)
+                                    )
+                                } else {
+                                    drawRoundRect(
+                                        color = guideColor,
+                                        topLeft = Offset(left, size.height - barHeight),
+                                        size = Size(barWidth, barHeight),
+                                        cornerRadius = CornerRadius(4f, 4f)
+                                    )
+                                }
                             }
                         }
                         Spacer(modifier = Modifier.height(6.dp))
@@ -263,10 +541,19 @@ fun StatsScreen(viewModel: LedgerViewModel) {
             items(activeSummary, key = { it.category }) { row ->
                 val ratio = if (activeTotal > 0) row.totalCents.toFloat() / activeTotal.toFloat() else 0f
                 val color = categoryColor(row.category)
+                val isSelected = selectedCategory == row.category
                 Card(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable {
+                            selectedCategory = if (isSelected) null else row.category
+                        },
                     shape = RoundedCornerShape(14.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                    border = if (isSelected) BorderStroke(1.2.dp, color.copy(alpha = 0.7f)) else null,
+                    colors = CardDefaults.cardColors(
+                        containerColor = if (isSelected) color.copy(alpha = 0.06f) else MaterialTheme.colorScheme.surface
+                    )
                 ) {
                     Column(
                         modifier = Modifier

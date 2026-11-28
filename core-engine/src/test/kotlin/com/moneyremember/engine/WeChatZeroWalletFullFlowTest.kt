@@ -1755,4 +1755,70 @@ class WeChatZeroWalletFullFlowTest {
         assertEquals(1L, rpDraft!!.amountCents)
         assertEquals("微信零钱", rpDraft.accountHint)
     }
+
+    @Test
+    fun `first-tap RemittanceDetailUI refund with 已退还给你 or 已退还至零钱 captures immediately, Rule F4 captures in chat without tap, and revisiting detail never duplicates expense`() {
+        // 1. First-tap RemittanceDetailUI with "已退还给你" + "已退还至零钱" (WITHOUT tapping 账单详情!)
+        val firstTapRefund1 = engine.parseAccessibility(
+            RawAccessibilityEvent(
+                packageName = AccessibilityScreenParser.PACKAGE_WECHAT,
+                className = "com.tencent.mm.plugin.remittance.ui.RemittanceDetailUI",
+                screenTexts = listOf("已退还", "*0.01", "已退还给你，资金已退还至零钱", "转账时间", "2026年11月27日 18:14:00", "退还时间", "2026年11月27日 18:14:20", "查看详情"),
+                timestampMillis = baseMillis
+            ),
+            captureSource = CaptureSource.OCR
+        )
+        assertNotNull(firstTapRefund1, "First-tap RemittanceDetailUI saying '已退还给你' must NOT be blocked as user-return!")
+        assertEquals(TransactionType.REFUND, firstTapRefund1!!.type)
+        assertEquals(1L, firstTapRefund1.amountCents)
+
+        // 2. User returning someone else's transfer ("已退还给对方") MUST still be blocked!
+        val userReturnBlocked = engine.parseAccessibility(
+            RawAccessibilityEvent(
+                packageName = AccessibilityScreenParser.PACKAGE_WECHAT,
+                className = "com.tencent.mm.plugin.remittance.ui.RemittanceDetailUI",
+                screenTexts = listOf("已退还", "￥50.00", "已退还给对方", "退还时间", "2026年11月27日 18:14:20"),
+                timestampMillis = baseMillis
+            )
+        )
+        assertNull(userReturnBlocked, "'已退还给对方' must still be ignored!")
+
+        // 3. Revisiting your own pending transfer on RemittanceDetailUI ("待孙奇远确认收款 | 重发转账消息") MUST NOT emit duplicate EXPENSE!
+        val pendingRevisit = engine.parseAccessibility(
+            RawAccessibilityEvent(
+                packageName = AccessibilityScreenParser.PACKAGE_WECHAT,
+                className = "com.tencent.mm.plugin.remittance.ui.RemittanceDetailUI",
+                screenTexts = listOf("待孙奇远确认收款", "￥0.01", "1天内对方未收款，将退还给你", "重发转账消息"),
+                timestampMillis = baseMillis + 60_000L
+            )
+        )
+        assertNull(pendingRevisit, "Viewing pending transfer on RemittanceDetailUI must NOT duplicate outgoing EXPENSE!")
+
+        // 4. Rule F4: User sent ¥0.01 (recorded via UIPageFragmentActivity), left chat, came back later with NO notification ->
+        //    opening chat room with bottom refunded bubble immediately emits REFUND without even tapping the bubble!
+        val chatTracker = WeChatChatTransferTracker(zoneId = zone)
+        chatTracker.markExternalOutgoingTransferRecorded("孙奇远", 1L, baseMillis, isPending = true)
+        val f4Matches = chatTracker.evaluate(
+            ChatRoomTransferSnapshot(
+                peerName = "孙奇远",
+                bubbles = listOf(
+                    ChatTransferBubble(ChatBubbleSide.RIGHT, TransferBubbleStatus.REFUNDED, 1L, 1200, 1440, "下午6:15", "蚊", rawStatusText = "已被退还"),
+                    ChatTransferBubble(ChatBubbleSide.LEFT, TransferBubbleStatus.REFUNDED, 1L, 1500, 1740, "下午6:15", "孙奇远", rawStatusText = "已退还")
+                ),
+                timestampMillis = baseMillis + 120_000L,
+                screenHeightPx = 2400
+            )
+        )
+        assertEquals(1, f4Matches.size, "Rule F4 must immediately emit REFUND when opening chat room for a known outgoing transfer!")
+        assertEquals(TransactionType.REFUND, f4Matches[0].transaction.type)
+        assertEquals(1L, f4Matches[0].transaction.amountCents)
+        assertEquals("孙奇远", f4Matches[0].transaction.merchant)
+
+        // 5. Visiting RemittanceDetailUI "孙奇远已收款" after sending is suppressed by consumeExternalOutgoingTransferIfAlreadyRecorded!
+        chatTracker.markExternalOutgoingTransferRecorded("孙奇远", 8800L, baseMillis + 200_000L, isPending = true)
+        assertTrue(
+            chatTracker.consumeExternalOutgoingTransferIfAlreadyRecorded("孙奇远", 8800L, baseMillis + 260_000L),
+            "Re-opening RemittanceDetailUI for an already-recorded outgoing transfer must suppress duplicate EXPENSE!"
+        )
+    }
 }

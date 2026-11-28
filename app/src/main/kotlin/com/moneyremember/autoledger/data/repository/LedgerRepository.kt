@@ -298,6 +298,36 @@ class LedgerRepository(
         transactionDao.deleteById(id)
     }
 
+    suspend fun deleteTransactionsBatch(ids: Set<Long>): Int = captureMutex.withLock {
+        var deleted = 0
+        for (id in ids) {
+            val existing = transactionDao.getById(id) ?: continue
+            val account = accountDao.findByName(existing.accountName)
+            if (account != null) {
+                val reverseDelta = when (existing.txType()) {
+                    TransactionType.EXPENSE -> existing.amountCents
+                    TransactionType.INCOME, TransactionType.REFUND -> -existing.amountCents
+                    TransactionType.TRANSFER -> 0L
+                }
+                if (reverseDelta != 0L) {
+                    accountDao.adjustBalance(account.id, reverseDelta)
+                }
+            }
+            transactionDao.deleteById(id)
+            deleted++
+        }
+        deleted
+    }
+
+    suspend fun updateCategoryBatch(ids: Set<Long>, category: String): Int = captureMutex.withLock {
+        var updated = 0
+        for (id in ids) {
+            transactionDao.updateCategory(id, category)
+            updated++
+        }
+        updated
+    }
+
     suspend fun updateAccountBalance(accountId: Long, newBalanceCents: Long) {
         accountDao.setBalance(accountId, newBalanceCents)
     }

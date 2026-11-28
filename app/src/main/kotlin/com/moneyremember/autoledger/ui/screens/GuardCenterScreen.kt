@@ -110,6 +110,9 @@ fun GuardCenterScreen(
     var repoInput by remember(settings.githubRepo) { mutableStateOf(settings.githubRepo) }
     var mirrorInput by remember(settings.mirrorProxyPrefix) { mutableStateOf(settings.mirrorProxyPrefix) }
     var showAdvancedUpdateConfig by remember { mutableStateOf(false) }
+    var showShizukuCard by remember(shizukuState.daemonWatchdogRunning) {
+        mutableStateOf(shizukuState.daemonWatchdogRunning || shizukuState.availability == ShizukuAvailability.READY)
+    }
 
     var showEmailSyncPanel by remember { mutableStateOf(settings.emailAddress.isNotBlank()) }
     var emailInput by remember(settings.emailAddress) { mutableStateOf(settings.emailAddress) }
@@ -386,13 +389,15 @@ fun GuardCenterScreen(
                         else -> MaterialTheme.colorScheme.onSurfaceVariant
                     }
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showShizukuCard = !showShizukuCard },
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text("Shizuku 免 Root 强力防掉线", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                                Text("进阶：Shizuku 守护（需 Wi-Fi，可选）", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
                                     text = badgeText,
@@ -405,93 +410,106 @@ fun GuardCenterScreen(
                                         .padding(horizontal = 6.dp, vertical = 2.dp)
                                 )
                             }
+                            if (!showShizukuCard) {
+                                Text(
+                                    text = "日常不连 Wi-Fi 无需开启，使用上方「多任务加锁 + 自启动 + 省电无限制」即可；点此展开",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        TextButton(onClick = { showShizukuCard = !showShizukuCard }) {
+                            Text(if (showShizukuCard) "收起" else "展开", fontSize = 12.sp)
+                        }
+                    }
+
+                    if (showShizukuCard) {
+                        Text(
+                            text = "手机无线调试启动 Shizuku 后，一键授予永久无障碍自愈权限 + 启动独立进程看门狗；哪怕误清后台也能 15 秒内自动拉活！",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+
+                        if (shizukuState.writeSecureSettingsGranted) {
                             Text(
-                                text = "手机无线调试启动 Shizuku 后，一键授予永久无障碍自愈权限 + 启动独立进程看门狗；哪怕误清后台也能 15 秒内自动拉活！",
+                                text = "✓ 已获得 WRITE_SECURE_SETTINGS 永久自愈权限（重启手机依然生效，可自动拉起被杀的无障碍服务）",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                color = IncomeGreen,
+                                fontWeight = FontWeight.Medium
                             )
                         }
-                    }
 
-                    if (shizukuState.writeSecureSettingsGranted) {
-                        Text(
-                            text = "✓ 已获得 WRITE_SECURE_SETTINGS 永久自愈权限（重启手机依然生效，可自动拉起被杀的无障碍服务）",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = IncomeGreen,
-                            fontWeight = FontWeight.Medium
-                        )
-                    }
-
-                    if (shizukuState.statusDetail.isNotBlank()) {
-                        Text(
-                            text = shizukuState.statusDetail,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = TealPrimary
-                        )
-                    }
-
-                    when (shizukuState.availability) {
-                        ShizukuAvailability.NOT_INSTALLED -> {
+                        if (shizukuState.statusDetail.isNotBlank()) {
                             Text(
-                                text = "免电脑 3 步开启：① 安装 Shizuku → ② 系统开发者选项开「无线调试」并在 Shizuku 内配对启动 → ③ 回到本页点一键授权。",
+                                text = shizukuState.statusDetail,
                                 style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(MaterialTheme.colorScheme.surfaceVariant)
-                                    .padding(10.dp)
+                                color = TealPrimary
                             )
-                            OutlinedButton(
-                                onClick = { ShizukuGuardManager.openShizukuDownloadPage(context) },
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text("前往下载 Shizuku（官方开源）")
-                            }
                         }
-                        ShizukuAvailability.NOT_RUNNING -> {
-                            Button(
-                                onClick = {
-                                    if (!ShizukuGuardManager.openShizukuApp(context)) {
-                                        ShizukuGuardManager.openShizukuDownloadPage(context)
-                                    }
-                                },
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text("打开 Shizuku（通过无线调试启动）")
-                            }
-                        }
-                        ShizukuAvailability.PERMISSION_REQUIRED -> {
-                            Button(
-                                onClick = { viewModel.requestShizukuPermission() },
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text("一键授权 Shizuku 并开启防掉线守护")
-                            }
-                        }
-                        ShizukuAvailability.READY -> {
-                            Button(
-                                onClick = { viewModel.activateShizukuSuperGuard(enableDaemon = true) },
-                                enabled = !shizukuState.isBusy,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                if (shizukuState.isBusy) {
-                                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = Color.White)
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text("正在注入保活白名单...")
-                                } else {
-                                    Text(
-                                        if (shizukuState.daemonWatchdogRunning) "重新校准白名单与无障碍/通知连接"
-                                        else "一键注入永久保活 + 开启 15 秒独立守护"
-                                    )
-                                }
-                            }
-                            if (shizukuState.daemonWatchdogRunning) {
+
+                        when (shizukuState.availability) {
+                            ShizukuAvailability.NOT_INSTALLED -> {
+                                Text(
+                                    text = "免电脑 3 步开启：① 安装 Shizuku → ② 系统开发者选项开「无线调试」并在 Shizuku 内配对启动 → ③ 回到本页点一键授权。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                                        .padding(10.dp)
+                                )
                                 OutlinedButton(
-                                    onClick = { viewModel.stopShizukuDaemon() },
+                                    onClick = { ShizukuGuardManager.openShizukuDownloadPage(context) },
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
-                                    Text("停止 Shizuku 独立看门狗")
+                                    Text("前往下载 Shizuku（官方开源）")
+                                }
+                            }
+                            ShizukuAvailability.NOT_RUNNING -> {
+                                Button(
+                                    onClick = {
+                                        if (!ShizukuGuardManager.openShizukuApp(context)) {
+                                            ShizukuGuardManager.openShizukuDownloadPage(context)
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text("打开 Shizuku（通过无线调试启动）")
+                                }
+                            }
+                            ShizukuAvailability.PERMISSION_REQUIRED -> {
+                                Button(
+                                    onClick = { viewModel.requestShizukuPermission() },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text("一键授权 Shizuku 并开启防掉线守护")
+                                }
+                            }
+                            ShizukuAvailability.READY -> {
+                                Button(
+                                    onClick = { viewModel.activateShizukuSuperGuard(enableDaemon = true) },
+                                    enabled = !shizukuState.isBusy,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    if (shizukuState.isBusy) {
+                                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = Color.White)
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("正在注入保活白名单...")
+                                    } else {
+                                        Text(
+                                            if (shizukuState.daemonWatchdogRunning) "重新校准白名单与无障碍/通知连接"
+                                            else "一键注入永久保活 + 开启 15 秒独立守护"
+                                        )
+                                    }
+                                }
+                                if (shizukuState.daemonWatchdogRunning) {
+                                    OutlinedButton(
+                                        onClick = { viewModel.stopShizukuDaemon() },
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text("停止 Shizuku 独立看门狗")
+                                    }
                                 }
                             }
                         }
