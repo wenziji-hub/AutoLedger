@@ -117,8 +117,9 @@ object TransactionDeduplicator {
             candidate.captureSource == CaptureSource.OCR
         val existingHasScreenSource = CaptureSource.ACCESSIBILITY in existing.sources ||
             CaptureSource.OCR in existing.sources
+        val involvesOcr = candidate.captureSource == CaptureSource.OCR || CaptureSource.OCR in existing.sources
         if (isScreenSource && existingHasScreenSource && existing.platform == candidate.platform) {
-            return timeDelta <= 6_000L && isSameOrGenericMerchant(existing.merchant, candidate.merchant)
+            return timeDelta <= 6_000L && isSameOrGenericMerchant(existing.merchant, candidate.merchant, allowOcrFuzzy = involvesOcr)
         }
 
         // Different sources firing for the same payment (e.g. WeChat Accessibility + Bank SMS)
@@ -194,10 +195,14 @@ object TransactionDeduplicator {
         return false
     }
 
-    private fun isSameOrGenericMerchant(m1: String, m2: String): Boolean {
+    private fun isSameOrGenericMerchant(m1: String, m2: String, allowOcrFuzzy: Boolean = false): Boolean {
         if (m1.equals(m2, ignoreCase = true)) return true
         if (m1 in genericMerchants || m2 in genericMerchants) return true
-        return m1.contains(m2) || m2.contains(m1)
+        if (m1.contains(m2) || m2.contains(m1)) return true
+        if (allowOcrFuzzy && com.moneyremember.engine.parser.WeChatPaymentEnricher.isLikelyOcrNameTypo(m1, m2)) {
+            return true
+        }
+        return false
     }
 
     private fun buildMergeOrIgnore(

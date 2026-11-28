@@ -213,20 +213,41 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
         // 3. Handle clicks on RemittanceDetailUI (tapping "收款"/"退还"), Kinda payment pages, and Draft Prepare screens
         if (event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED) {
             if (pkg == AccessibilityScreenParser.PACKAGE_WECHAT) {
+                val clickedLabel = buildString {
+                    event.text?.forEach { append(it) }
+                    event.contentDescription?.let { append(it) }
+                }.trim()
                 val isStrictRemittance = isStrictRemittanceDetailActivity(effectiveClass)
                 val isKinda = isKindaOcrWhitelistedActivity(effectiveClass)
                 if (isStrictRemittance || isKinda) {
+                    val isNavOrExitClick = clickedLabel == "返回" ||
+                        clickedLabel == "关闭" ||
+                        clickedLabel == "完成" ||
+                        clickedLabel.equals("Navigate up", ignoreCase = true) ||
+                        clickedLabel.contains("返回") ||
+                        clickedLabel == "详情" ||
+                        clickedLabel == "查看详情" ||
+                        clickedLabel == "账单详情"
+                    if (isNavOrExitClick) {
+                        // Never reset capture cooldown or fire OCR while exiting RemittanceDetailUI (prevents mid-swipe-back duplicates!)
+                        cancelPendingOcr()
+                        return
+                    }
+                    val isPendingTransferAccept = (now - lastTransferAcceptPendingAtMillis) <= 25_000L
                     // Only arm Remittance fast-tap fallback (Rule D) on real RemittanceDetailUI or confirmed transfer-accept screens!
-                    if (isStrictRemittance || (now - lastTransferAcceptPendingAtMillis) <= 25_000L) {
+                    if (isStrictRemittance || isPendingTransferAccept) {
                         AutoLedgerApp.instance.captureCoordinator.onWeChatRemittancePageVisited(clickedInside = true)
                     }
-                    // After tapping 收款 or completing password inside Kinda, status updates in-place without Activity change
-                    lastWindowCapturedAtMillis = 0L
-                    mainHandler.postDelayed({ scanVisibleWindows(pkg, effectiveClass, null) }, 400L)
-                    mainHandler.postDelayed({ scanVisibleWindows(pkg, effectiveClass, null) }, 1000L)
-                    if (isKinda) {
-                        mainHandler.postDelayed({ requestSurgicalKindaOcr(effectiveClass) }, 650L)
-                        mainHandler.postDelayed({ requestSurgicalKindaOcr(effectiveClass) }, 1900L)
+                    // Only reset capture cooldown & re-OCR if page hasn't been captured yet OR user just tapped 收款 / password confirm!
+                    val shouldReocrOnClick = lastWindowCapturedAtMillis == 0L || !isStrictRemittance || isPendingTransferAccept
+                    if (shouldReocrOnClick) {
+                        lastWindowCapturedAtMillis = 0L
+                        mainHandler.postDelayed({ scanVisibleWindows(pkg, effectiveClass, null) }, 400L)
+                        mainHandler.postDelayed({ scanVisibleWindows(pkg, effectiveClass, null) }, 1000L)
+                        if (isKinda) {
+                            mainHandler.postDelayed({ requestSurgicalKindaOcr(effectiveClass) }, 650L)
+                            mainHandler.postDelayed({ requestSurgicalKindaOcr(effectiveClass) }, 1900L)
+                        }
                     }
                 } else if (isWeChatDraftObserveActivity(effectiveClass)) {
                     // Immediately capture final typed amount on LuckyMoneyPrepareUI / RemittanceUI
@@ -236,10 +257,6 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
                     }
                     // Scan BEFORE checking/marking submit so activeRedPacketDraft is populated first!
                     scanVisibleWindows(pkg, effectiveClass, null)
-                    val clickedLabel = buildString {
-                        event.text?.forEach { append(it) }
-                        event.contentDescription?.let { append(it) }
-                    }
                     val isExplicitRedPacketSubmitClick = clickedLabel.contains("塞钱进红包") ||
                         clickedLabel.contains("发红包") ||
                         clickedLabel == "确定"

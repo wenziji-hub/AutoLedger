@@ -1935,4 +1935,159 @@ class WeChatZeroWalletFullFlowTest {
         assertEquals(6600L, parsedIncoming!!.amountCents)
         assertEquals(TransactionType.INCOME, parsedIncoming.type)
     }
+
+    @Test
+    fun `real-world RemittanceDetailUI OCR refund fixes garbled timestamp, corrects OCR peer typo, rejects half-swipe composite frames, and fuzzy-dedups`() {
+        val transferMillis = LocalDateTime.of(2026, 11, 28, 15, 52, 14)
+            .atZone(zone)
+            .toInstant()
+            .toEpochMilli()
+        val refundMillis = LocalDateTime.of(2026, 11, 28, 15, 52, 26)
+            .atZone(zone)
+            .toInstant()
+            .toEpochMilli()
+        val capturedMillis = LocalDateTime.of(2026, 11, 28, 15, 52, 57)
+            .atZone(zone)
+            .toInstant()
+            .toEpochMilli()
+        val swipeBackMillis = LocalDateTime.of(2026, 11, 28, 15, 53, 21)
+            .atZone(zone)
+            .toInstant()
+            .toEpochMilli()
+
+        // 1. Verbatim real-world 15:52:57 OCR log ("机槭张奕塘己退还", "退軟时间")
+        val realRefundTokens = listOf(
+            "●.",
+            "机槭张奕塘己退还",
+            "0.01",
+            "已退款到零钱 详情",
+            "转账时间",
+            "2026年11月28日 15:52:14",
+            "退軟时间",
+            "2026年11月28日 15:52:26"
+        )
+        val refundEvent = RawAccessibilityEvent(
+            packageName = AccessibilityScreenParser.PACKAGE_WECHAT,
+            className = "com.tencent.mm.plugin.remittance.ui.RemittanceDetailUI",
+            screenTexts = realRefundTokens,
+            timestampMillis = capturedMillis
+        )
+        val parsedRefund = engine.parseAccessibility(refundEvent, captureSource = CaptureSource.OCR)
+        assertNotNull(parsedRefund, "Valid RemittanceDetailUI OCR refund must parse!")
+        assertEquals(TransactionType.REFUND, parsedRefund!!.type)
+        assertEquals(1L, parsedRefund.amountCents)
+        assertEquals(
+            refundMillis,
+            parsedRefund.occurredAtMillis,
+            "Must normalize 退軟时间 -> 退款时间 and extract exact refund timestamp 15:52:26 (not transfer time 15:52:14)!"
+        )
+        assertTrue(parsedRefund.occurredAtMillis != transferMillis)
+
+        // Even if OCR severely garbles the refund label ("退X时问"), bottom-most full timestamp 15:52:26 still wins over 转账时间!
+        val garbledLabelEvent = refundEvent.copy(
+            screenTexts = realRefundTokens.map { if (it == "退軟时间") "退X时问" else it }
+        )
+        val parsedGarbled = engine.parseAccessibility(garbledLabelEvent, captureSource = CaptureSource.OCR)
+        assertNotNull(parsedGarbled)
+        assertEquals(refundMillis, parsedGarbled!!.occurredAtMillis)
+
+        // Enricher auto-corrects 1-char OCR typo "机槭张奕塘" -> exact native Accessibility peer "机械张奕塘"
+        val draftTracker = WeChatPaymentDraftTracker()
+        val chatTracker = WeChatChatTransferTracker()
+        val enrichedRefund = WeChatPaymentEnricher.enrich(
+            parsed = parsedRefund,
+            screenTexts = realRefundTokens,
+            activeChatPeer = "机械张奕塘",
+            timestampMillis = capturedMillis,
+            paymentDraftTracker = draftTracker,
+            chatTracker = chatTracker,
+            recordToChatTracker = false
+        )
+        assertEquals("机械张奕塘", enrichedRefund.merchant)
+
+        // Unrelated merchant ("瑞幸咖啡") must NOT be overwritten by activeChatPeer ("机械张奕塘")!
+        val coffeePay = parsedRefund.copy(
+            type = TransactionType.EXPENSE,
+            amountCents = 1850L,
+            merchant = "瑞幸咖啡",
+            captureSource = CaptureSource.OCR
+        )
+        val enrichedCoffee = WeChatPaymentEnricher.enrich(
+            parsed = coffeePay,
+            screenTexts = listOf("支付成功", "瑞幸咖啡", "￥18.50", "完成"),
+            activeChatPeer = "机械张奕塘",
+            timestampMillis = capturedMillis,
+            paymentDraftTracker = draftTracker,
+            chatTracker = chatTracker,
+            recordToChatTracker = false
+        )
+        assertEquals("瑞幸咖啡", enrichedCoffee.merchant)
+
+        // 2. Verbatim real-world 15:53:21 mid-swipe-back half-screen composite frame MUST be rejected!
+        val halfSwipeEvent = RawAccessibilityEvent(
+            packageName = AccessibilityScreenParser.PACKAGE_WECHAT,
+            className = "com.tencent.mm.plugin.remittance.ui.RemittanceDetailUI",
+            screenTexts = listOf(
+                "609",
+                "机械张交塘",
+                "●•.",
+                "2点半来实验室",
+                "我到哪里稍微复习一下",
+                "机械张奕塘 己退还",
+                "或者我在宿舍复习ー下",
+                "¥0.01",
+                "OK",
+                "已退款到零钱 详情",
+                "下午2:29",
+                "转账时间"
+            ),
+            timestampMillis = swipeBackMillis
+        )
+        assertNull(
+            engine.parseAccessibility(halfSwipeEvent, captureSource = CaptureSource.OCR, allowHistoricalReentry = false),
+            "Mid-swipe-back composite frame leaking chat time divider '下午2:29' must be rejected!"
+        )
+        assertNull(
+            engine.parseAccessibility(halfSwipeEvent, captureSource = CaptureSource.OCR, allowHistoricalReentry = true),
+            "Mid-swipe-back composite frame must stay rejected even with allowHistoricalReentry = true!"
+        )
+
+        // 3. Clipped RemittanceDetailUI OCR frame without chat divider AND without full YYYY年MM月DD日 timestamp MUST be rejected!
+        val clippedNoTimestampEvent = RawAccessibilityEvent(
+            packageName = AccessibilityScreenParser.PACKAGE_WECHAT,
+            className = "com.tencent.mm.plugin.remittance.ui.RemittanceDetailUI",
+            screenTexts = listOf("机械张奕塘 己退还", "¥0.01", "已退款到零钱 详情", "转账时间"),
+            timestampMillis = swipeBackMillis
+        )
+        assertNull(
+            engine.parseAccessibility(clippedNoTimestampEvent, captureSource = CaptureSource.OCR, allowHistoricalReentry = false),
+            "Clipped RemittanceDetailUI OCR frame missing full timestamp must be rejected!"
+        )
+
+        // 4. OCR fuzzy deduplication: "机槭张奕塘" vs "机械张奕塘" within 6s deduplicates instead of double-inserting!
+        val existingSnapshot = ExistingRecordSnapshot(
+            id = 101L,
+            amountCents = 1L,
+            type = TransactionType.REFUND,
+            platform = PaymentPlatform.WECHAT,
+            merchant = "机槭张奕塘",
+            accountHint = "微信零钱",
+            tradeNo = null,
+            cardTail = null,
+            balanceAfterCents = null,
+            occurredAtMillis = refundMillis,
+            sources = setOf(CaptureSource.OCR)
+        )
+        val fuzzyCandidate = enrichedRefund.copy(occurredAtMillis = refundMillis + 2_000L)
+        val dedupDecision = TransactionDeduplicator.evaluate(fuzzyCandidate, listOf(existingSnapshot))
+        assertTrue(
+            dedupDecision is DeduplicationDecision.IgnoreDuplicate || dedupDecision is DeduplicationDecision.MergeWithExisting,
+            "1-char OCR typo ('机槭张奕塘' vs '机械张奕塘') within 6s must deduplicate, got $dedupDecision"
+        )
+
+        // Unrelated merchants within 6s must still insert as distinct transactions
+        val distinctCandidate = fuzzyCandidate.copy(merchant = "瑞幸咖啡")
+        val distinctDecision = TransactionDeduplicator.evaluate(distinctCandidate, listOf(existingSnapshot))
+        assertTrue(distinctDecision is DeduplicationDecision.InsertNew)
+    }
 }

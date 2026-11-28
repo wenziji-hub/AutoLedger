@@ -205,7 +205,7 @@ object AccessibilityScreenParser {
         }
 
         val parsed = when (event.packageName) {
-            PACKAGE_WECHAT -> parseWeChatScreen(tokens, joined, event.timestampMillis, clsSimple, allowHistoricalReentry)
+            PACKAGE_WECHAT -> parseWeChatScreen(tokens, joined, event.timestampMillis, clsSimple, captureSource, allowHistoricalReentry)
             PACKAGE_ALIPAY -> parseAlipayScreen(tokens, joined, event.timestampMillis)
             PACKAGE_UNIONPAY -> parseGenericPayScreen(tokens, joined, PaymentPlatform.UNIONPAY, "云闪付", event.timestampMillis)
             PACKAGE_MEITUAN -> parseGenericPayScreen(tokens, joined, PaymentPlatform.MEITUAN, "美团支付", event.timestampMillis)
@@ -225,7 +225,7 @@ object AccessibilityScreenParser {
     fun normalizeOcrTextNoise(raw: String): String {
         var s = raw.replace('\u00A0', ' ').trim()
         s = s.trimStart('|', '｜').trimEnd('|', '｜').trim()
-        // Fix Chinese OCR 己/已 confusion in payment keywords
+        // Fix Chinese OCR 己/已, 軟/软->款, and 问->间 confusions in payment keywords
         s = s.replace("己收款", "已收款")
             .replace("己收钱", "已收钱")
             .replace("己存入", "已存入")
@@ -237,6 +237,13 @@ object AccessibilityScreenParser {
             .replace("己退还", "已退还")
             .replace("己退回", "已退回")
             .replace("己过期", "已过期")
+            .replace("退軟", "退款")
+            .replace("退软", "退款")
+            .replace("退还时问", "退还时间")
+            .replace("退款时问", "退款时间")
+            .replace("转账时问", "转账时间")
+            .replace("收款时问", "收款时间")
+            .replace("收钱时问", "收钱时间")
         // Fix OCR O/0 confusion in decimal money tokens like "YO.01", "O.01", "￥1O.00", "12.5O"
         ocrDecimalWithORegex.matchEntire(s)?.let { m ->
             val num = m.groupValues[2]
@@ -359,6 +366,7 @@ object AccessibilityScreenParser {
         joined: String,
         timestampMillis: Long,
         clsSimple: String = "",
+        captureSource: CaptureSource = CaptureSource.ACCESSIBILITY,
         allowHistoricalReentry: Boolean = false
     ): ParsedTransaction? {
         // Never record when YOU returned someone else's incoming transfer (money never entered your wallet!)
@@ -547,21 +555,46 @@ object AccessibilityScreenParser {
             }
         }
 
-        // On RemittanceDetailUI / Bill Detail screens, if an embedded transaction timestamp is clearly in the past (> 30 min ago),
-        // reject it so opening old transfer details or old bills never creates duplicate records.
+        val isRemittanceDetail = clsSimple.contains("remittance") && clsSimple.contains("detail")
+
+        // Guard against mid-swipe-back animation composite OCR frames on RemittanceDetailUI:
+        // when the user swipes back from RemittanceDetailUI to the chat room, WeChat briefly renders
+        // left-half chat bubbles (containing chat time dividers like "下午2:29") alongside right-half
+        // clipped RemittanceDetailUI (with full YYYY年MM月DD日 timestamps clipped off).
+        if (isRemittanceDetail && captureSource == CaptureSource.OCR) {
+            if (tokens.any { WeChatChatTransferTracker.isWeChatTimeDivider(it) }) {
+                return null
+            }
+        }
+
+        // Extract embedded transaction timestamp:
+        // - For REFUND/INCOME on RemittanceDetailUI, prefer explicit refund/receipt label OR the
+        //   bottom-most/latest full timestamp (so even if OCR garbles "退还时间", we still pick the
+        //   actual refund time rather than the earlier "转账时间" above it!).
         val embeddedTimeStr = when (type) {
-            TransactionType.INCOME -> findValueAfterKeys(tokens, listOf("收款时间", "收钱时间", "转账时间", "支付时间", "创建时间"))
-            TransactionType.REFUND -> findValueAfterKeys(tokens, listOf("退还时间", "退款时间", "转账时间", "支付时间", "创建时间"))
+            TransactionType.INCOME -> findValueAfterKeys(tokens, listOf("收款时间", "收钱时间"))
+            TransactionType.REFUND -> findValueAfterKeys(tokens, listOf("退还时间", "退款时间"))
             else -> findValueAfterKeys(tokens, listOf("支付时间", "转账时间", "收款时间", "收钱时间", "创建时间"))
         }
         val embeddedMillis = embeddedTimeStr?.let { parseEmbeddedDateTimeMillis(it) }
-            ?: if (clsSimple.contains("remittance") && clsSimple.contains("detail")) {
-                // Fallback when OCR omits/merges "退还时间"/"收款时间" label: bottom-most timestamp on RemittanceDetailUI
-                // is the completion/refund time, cleanly separating two distinct refunds tapped back-to-back!
+            ?: if (isRemittanceDetail && (type == TransactionType.REFUND || type == TransactionType.INCOME)) {
                 tokens.asReversed().firstNotNullOfOrNull { parseEmbeddedDateTimeMillis(it) }
             } else {
                 null
             }
+            ?: findValueAfterKeys(tokens, listOf("转账时间", "支付时间", "创建时间"))?.let { parseEmbeddedDateTimeMillis(it) }
+            ?: if (isRemittanceDetail) {
+                tokens.asReversed().firstNotNullOfOrNull { parseEmbeddedDateTimeMillis(it) }
+            } else {
+                null
+            }
+
+        // Every settled WeChat RemittanceDetailUI displays a full YYYY年MM月DD日 timestamp; an OCR frame
+        // of RemittanceDetailUI with ZERO parseable full timestamps is a clipped/mid-transition frame!
+        if (isRemittanceDetail && captureSource == CaptureSource.OCR && embeddedMillis == null) {
+            return null
+        }
+
         // On RemittanceDetailUI / Bill Detail screens, keep the stateless default cutoff at 30 min so
         // viewing old details never creates duplicates unless CaptureCoordinator explicitly enables
         // `allowHistoricalReentry` (e.g. user deleted a bill or opened a same-day transfer missing from DB).

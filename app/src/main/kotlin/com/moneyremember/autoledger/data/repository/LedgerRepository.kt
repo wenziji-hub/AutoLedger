@@ -20,6 +20,7 @@ import com.moneyremember.engine.model.ReconciliationReport
 import com.moneyremember.engine.model.TransactionType
 import com.moneyremember.engine.parser.AccountBalanceSync
 import com.moneyremember.engine.parser.WalletDetailSyncBatch
+import com.moneyremember.engine.parser.WeChatPaymentEnricher
 import com.moneyremember.engine.rules.AutoCategorizer
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.sync.Mutex
@@ -347,7 +348,8 @@ class LedgerRepository(
                 rowMerchant in genericNames ||
                 rowMerchant.equals(cleanMerchant, ignoreCase = true) ||
                 rowMerchant.contains(cleanMerchant, ignoreCase = true) ||
-                cleanMerchant.contains(rowMerchant, ignoreCase = true)
+                cleanMerchant.contains(rowMerchant, ignoreCase = true) ||
+                WeChatPaymentEnricher.isLikelyOcrNameTypo(rowMerchant, cleanMerchant)
         }
     }
 
