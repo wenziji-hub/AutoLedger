@@ -13,7 +13,8 @@ import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import androidx.core.app.NotificationManagerCompat
 import com.moneyremember.autoledger.AutoLedgerApp
-import com.moneyremember.engine.model.RawNotificationEvent
+import com.moneyremember.engine.dedup.IncomingNotificationPacket
+import com.moneyremember.engine.dedup.MessagingNotificationLine
 import com.moneyremember.engine.parser.GenericPaymentNotificationParser
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -64,56 +65,33 @@ class PaymentNotificationListenerService : NotificationListenerService() {
         if ((notification.flags and Notification.FLAG_ONGOING_EVENT) != 0) return
         if (!GenericPaymentNotificationParser.isKnownPackage(pkg)) return
 
-        val extras = notification.extras ?: Bundle.EMPTY
-        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
-        val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString().orEmpty()
-        val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty()
-        val subText = extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString().orEmpty()
-        val ticker = notification.tickerText?.toString().orEmpty()
-
-        // Extract InboxStyle text lines (WeChat frequently bundles multiple messages/receipts here!)
-        val textLines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)
-            ?.mapNotNull { it?.toString()?.trim() }
-            ?.filter { it.isNotEmpty() }
-            .orEmpty()
-
-        // Extract Android MessagingStyle messages (used by WeChat 8.x on Android 11-16!)
-        val messagingTexts = extractMessagingStyleLines(extras)
-
-        val candidateParts = LinkedHashSet<String>()
-        if (bigText.isNotBlank()) candidateParts.add(bigText.trim())
-        if (text.isNotBlank()) candidateParts.add(text.trim())
-        textLines.forEach { candidateParts.add(it) }
-        messagingTexts.forEach { candidateParts.add(it) }
-        if (ticker.isNotBlank()) candidateParts.add(ticker.trim())
-
-        val combinedBody = candidateParts.joinToString("\n")
-        if (title.isBlank() && combinedBody.isBlank()) return
-
-        AutoLedgerApp.instance.captureCoordinator.onNotificationReceived(
-            RawNotificationEvent(
-                packageName = pkg,
-                title = title,
-                content = combinedBody,
-                subText = subText,
-                timestampMillis = sbn.postTime.takeIf { it > 0 } ?: System.currentTimeMillis()
-            )
+        val packet = buildPacketFromNotification(
+            packageName = pkg,
+            notification = notification,
+            notificationKey = sbn.key.orEmpty(),
+            groupKey = sbn.groupKey.orEmpty(),
+            postTimeMillis = sbn.postTime
         )
+        AutoLedgerApp.instance.captureCoordinator.onNotificationPacketReceived(packet)
     }
 
-    @Suppress("DEPRECATION")
-    private fun extractMessagingStyleLines(extras: Bundle): List<String> {
-        val raw = extras.getParcelableArray(Notification.EXTRA_MESSAGES) ?: return emptyList()
-        val result = ArrayList<String>(raw.size)
-        for (item: Parcelable in raw) {
-            val bundle = item as? Bundle ?: continue
-            val sender = bundle.getCharSequence("sender")?.toString()?.trim().orEmpty()
-            val msgText = bundle.getCharSequence("text")?.toString()?.trim().orEmpty()
-            if (msgText.isNotEmpty()) {
-                result.add(if (sender.isNotEmpty()) "$sender: $msgText" else msgText)
-            }
+    override fun onNotificationRemoved(
+        sbn: StatusBarNotification?,
+        rankingMap: RankingMap?,
+        reason: Int
+    ) {
+        super.onNotificationRemoved(sbn, rankingMap, reason)
+        if (sbn != null) {
+            val isUserDismissal = reason == REASON_CLICK ||
+                reason == REASON_CANCEL ||
+                reason == REASON_CANCEL_ALL ||
+                reason == REASON_USER_STOPPED ||
+                reason == REASON_CLEAR_DATA
+            AutoLedgerApp.instance.captureCoordinator.onNotificationRemoved(
+                notificationKey = sbn.key,
+                isUserDismissal = isUserDismissal
+            )
         }
-        return result
     }
 
     companion object {
@@ -121,6 +99,83 @@ class PaymentNotificationListenerService : NotificationListenerService() {
 
         private val mainHandler = Handler(Looper.getMainLooper())
         private val isSelfToggling = AtomicBoolean(false)
+
+        fun buildPacketFromNotification(
+            packageName: String,
+            notification: Notification,
+            notificationKey: String,
+            groupKey: String,
+            postTimeMillis: Long,
+            fallbackTitle: String = "",
+            fallbackText: String = "",
+            postTimeIsSynthetic: Boolean = false
+        ): IncomingNotificationPacket {
+            val extras = notification.extras ?: Bundle.EMPTY
+            val rawTitle = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
+            val title = rawTitle.ifBlank { fallbackTitle }
+            val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString().orEmpty()
+            val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty()
+            val subText = extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString().orEmpty()
+            val ticker = notification.tickerText?.toString().orEmpty()
+
+            // Extract InboxStyle text lines (WeChat frequently bundles multiple messages/receipts here!)
+            val textLines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)
+                ?.mapNotNull { it?.toString()?.trim() }
+                ?.filter { it.isNotEmpty() }
+                .orEmpty()
+
+            // Extract Android MessagingStyle messages (used by WeChat 8.x & SMS apps on Android 11-16!)
+            val messagingLines = extractMessagingStyleLines(extras)
+
+            var primaryText = if (bigText.isNotBlank()) bigText.trim() else text.trim()
+            val secondaryText = if (bigText.isNotBlank() && text.isNotBlank() && text.trim() != bigText.trim()) {
+                text.trim()
+            } else {
+                ""
+            }
+            if (primaryText.isBlank() && secondaryText.isBlank() && ticker.isBlank() &&
+                textLines.isEmpty() && messagingLines.isEmpty() && fallbackText.isNotBlank()
+            ) {
+                primaryText = fallbackText.trim()
+            }
+
+            return IncomingNotificationPacket(
+                packageName = packageName,
+                notificationKey = notificationKey,
+                groupKey = groupKey,
+                isGroupSummary = (notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0,
+                postTimeMillis = postTimeMillis,
+                whenMillis = notification.`when`,
+                title = title,
+                primaryText = primaryText,
+                secondaryText = secondaryText,
+                subText = subText,
+                tickerText = ticker,
+                inboxLines = textLines,
+                messagingLines = messagingLines,
+                postTimeIsSynthetic = postTimeIsSynthetic
+            )
+        }
+
+        @Suppress("DEPRECATION")
+        private fun extractMessagingStyleLines(extras: Bundle): List<MessagingNotificationLine> {
+            val raw = extras.getParcelableArray(Notification.EXTRA_MESSAGES) ?: return emptyList()
+            val result = ArrayList<MessagingNotificationLine>(raw.size)
+            for (item: Parcelable in raw) {
+                val bundle = item as? Bundle ?: continue
+                var sender = bundle.getCharSequence("sender")?.toString()?.trim().orEmpty()
+                if (sender.isEmpty() && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+                    val person = bundle.getParcelable<android.app.Person>("sender_person")
+                    sender = person?.name?.toString()?.trim().orEmpty()
+                }
+                val msgText = bundle.getCharSequence("text")?.toString()?.trim().orEmpty()
+                val msgTime = bundle.getLong("time", 0L)
+                if (msgText.isNotEmpty()) {
+                    result.add(MessagingNotificationLine(sender = sender, text = msgText, timestampMillis = msgTime))
+                }
+            }
+            return result
+        }
 
         @Volatile
         private var lastComponentToggleMillis: Long = 0L

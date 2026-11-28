@@ -18,9 +18,9 @@ import com.moneyremember.engine.model.ParsedTransaction
 import com.moneyremember.engine.model.PaymentPlatform
 import com.moneyremember.engine.model.ReconciliationReport
 import com.moneyremember.engine.model.TransactionType
+import com.moneyremember.engine.overlay.OverlayUserEdits
 import com.moneyremember.engine.parser.AccountBalanceSync
 import com.moneyremember.engine.parser.WalletDetailSyncBatch
-import com.moneyremember.engine.parser.WeChatPaymentEnricher
 import com.moneyremember.engine.rules.AutoCategorizer
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.sync.Mutex
@@ -45,6 +45,47 @@ class LedgerRepository(
 
     // Serialize live capture inserts so simultaneous Accessibility + Notification + SMS events cannot race past deduplication
     private val captureMutex = Mutex()
+
+    private data class TrackedUserEdit(
+        val edits: OverlayUserEdits,
+        val updatedAtMillis: Long
+    )
+
+    // Guarded exclusively by captureMutex: remembers explicit user edits on live transactions
+    // so trailing multi-platform merges never clobber user-chosen type/account/category even after overlay dismissal.
+    private val userEditsByTxId = LinkedHashMap<Long, TrackedUserEdit>()
+
+    private fun recordUserEditLocked(
+        txId: Long,
+        editedType: Boolean = false,
+        editedAccount: Boolean = false,
+        editedCategory: Boolean = false
+    ) {
+        val now = System.currentTimeMillis()
+        pruneUserEditsLocked(now)
+        val prev = userEditsByTxId[txId]?.edits ?: OverlayUserEdits()
+        userEditsByTxId[txId] = TrackedUserEdit(
+            edits = prev.copy(
+                editedType = prev.editedType || editedType,
+                editedAccount = prev.editedAccount || editedAccount,
+                editedCategory = prev.editedCategory || editedCategory
+            ),
+            updatedAtMillis = now
+        )
+    }
+
+    private fun pruneUserEditsLocked(nowMillis: Long) {
+        val iter = userEditsByTxId.entries.iterator()
+        while (iter.hasNext()) {
+            if (nowMillis - iter.next().value.updatedAtMillis > 15 * 60 * 1000L) {
+                iter.remove()
+            }
+        }
+        while (userEditsByTxId.size > 64) {
+            val oldest = userEditsByTxId.keys.firstOrNull() ?: break
+            userEditsByTxId.remove(oldest)
+        }
+    }
 
     fun observeAllTransactions(): Flow<List<TransactionEntity>> = transactionDao.observeAll()
 
@@ -78,8 +119,9 @@ class LedgerRepository(
         packageOrSender: String,
         rawText: String
     ): CapturePersistResult = captureMutex.withLock {
-        val windowStart = parsed.occurredAtMillis - TransactionDeduplicator.BILL_RECONCILE_WINDOW_MILLIS
-        val windowEnd = parsed.occurredAtMillis + TransactionDeduplicator.BILL_RECONCILE_WINDOW_MILLIS
+        val queryWindow = TransactionDeduplicator.queryWindowFor(parsed)
+        val windowStart = parsed.occurredAtMillis - queryWindow
+        val windowEnd = parsed.occurredAtMillis + queryWindow
 
         val recent = transactionDao.getInRange(windowStart, windowEnd).toMutableList()
         if (!parsed.tradeNo.isNullOrBlank()) {
@@ -118,7 +160,8 @@ class LedgerRepository(
                     balanceAfterCents = tx.balanceAfterCents,
                     occurredAtMillis = tx.occurredAtMillis,
                     confirmedByUser = tx.captureSource == CaptureSource.MANUAL,
-                    rawSummary = tx.rawSummary
+                    rawSummary = tx.rawSummary,
+                    originChannels = tx.originChannel.trim()
                 )
                 val insertedId = transactionDao.insert(entityToInsert)
                 val saved = entityToInsert.copy(id = insertedId)
@@ -137,34 +180,90 @@ class LedgerRepository(
             is DeduplicationDecision.MergeWithExisting -> {
                 val existing = transactionDao.getById(decision.existingId)
                 if (existing != null) {
-                    val normalizedMergedAccount = normalizeAccountName(decision.mergedAccountHint, existing.txPlatform())
+                    pruneUserEditsLocked(System.currentTimeMillis())
+                    val userEdits = userEditsByTxId[existing.id]?.edits ?: OverlayUserEdits()
+                    val resolvedPlatform = decision.mergedPlatform ?: existing.txPlatform()
+                    val resolvedType = if (userEdits.editedType) {
+                        existing.txType()
+                    } else {
+                        decision.mergedType ?: existing.txType()
+                    }
+                    val normalizedMergedAccount = normalizeAccountName(decision.mergedAccountHint, resolvedPlatform)
+                    val oldAccount = accountDao.findByName(existing.accountName)
+                        ?: existing.cardTail?.let { accountDao.findByCardTail(it) }
+                    val existingTargetAccount = accountDao.findByName(normalizedMergedAccount)
+                        ?: decision.mergedCardTail?.let { accountDao.findByCardTail(it) }
+                    val canonicalMergedAccount = if (userEdits.editedAccount) {
+                        existing.accountName
+                    } else {
+                        existingTargetAccount?.name ?: normalizedMergedAccount
+                    }
                     val mergedSources = (existing.sourceSet() + decision.addedSource)
                         .joinToString(",") { it.name }
-                    val updated = existing.copy(
+                    val mergedChannels = (existing.originChannelSet() + decision.addedOriginChannel.trim())
+                        .filter { it.isNotEmpty() }
+                        .joinToString(",")
+                    val resolvedCategory = if (!userEdits.editedCategory &&
+                        !existing.confirmedByUser &&
+                        (decision.mergedMerchant != existing.merchant || resolvedType != existing.txType())
+                    ) {
+                        val customRules = getCustomEngineRules()
+                        AutoCategorizer.categorize(
+                            ParsedTransaction(
+                                amountCents = existing.amountCents,
+                                type = resolvedType,
+                                platform = resolvedPlatform,
+                                captureSource = decision.addedSource,
+                                merchant = decision.mergedMerchant,
+                                accountHint = canonicalMergedAccount,
+                                note = existing.note,
+                                occurredAtMillis = existing.occurredAtMillis
+                            ),
+                            customRules
+                        )
+                    } else {
+                        existing.category
+                    }
+                    var updated = existing.copy(
+                        type = resolvedType.name,
+                        platform = resolvedPlatform.name,
                         merchant = decision.mergedMerchant,
-                        accountName = normalizedMergedAccount,
+                        category = resolvedCategory,
+                        accountName = canonicalMergedAccount,
                         tradeNo = decision.mergedTradeNo,
                         cardTail = decision.mergedCardTail,
                         balanceAfterCents = decision.mergedBalanceAfterCents,
-                        captureSources = mergedSources
+                        captureSources = mergedSources,
+                        originChannels = mergedChannels
                     )
                     transactionDao.update(updated)
 
-                    // If account was upgraded (e.g., 微信零钱 -> 建设银行储蓄卡(3086)), reverse delta on old account
-                    if (existing.accountName != updated.accountName) {
-                        val oldAccount = accountDao.findByName(existing.accountName)
-                        if (oldAccount != null) {
+                    val accountChanged = !userEdits.editedAccount && (
+                        (oldAccount?.id != existingTargetAccount?.id) ||
+                            (oldAccount == null && existing.accountName != updated.accountName)
+                        )
+                    val typeChanged = !userEdits.editedType && existing.txType() != updated.txType()
+
+                    // Reconcile account balances safely:
+                    // - If switching accounts (e.g., 微信零钱 -> 建设银行储蓄卡(3086)), reverse old account's delta
+                    //   when the old row was adjusted by delta (not exact-balance synced).
+                    // - Never corrupt an exact-balance account when Bank SMS merely upgrades account display text on the same card!
+                    // - Never reverse/overwrite a user-edited account!
+                    if (accountChanged || typeChanged) {
+                        val shouldReverseOld = oldAccount != null && existing.balanceAfterCents == null &&
+                            (accountChanged || typeChanged)
+                        if (shouldReverseOld) {
                             val reverseDelta = when (existing.txType()) {
                                 TransactionType.EXPENSE -> existing.amountCents
                                 TransactionType.INCOME, TransactionType.REFUND -> -existing.amountCents
                                 TransactionType.TRANSFER -> 0L
                             }
                             if (reverseDelta != 0L) {
-                                accountDao.adjustBalance(oldAccount.id, reverseDelta)
+                                accountDao.adjustBalance(oldAccount!!.id, reverseDelta)
                             }
                         }
                         if (decision.mergedBalanceAfterCents == null) {
-                            ensureAccountForTransaction(
+                            val appliedAccount = ensureAccountForTransaction(
                                 accountHint = updated.accountName,
                                 platform = inferPlatformFromAccount(updated.accountName),
                                 cardTail = updated.cardTail,
@@ -172,18 +271,28 @@ class LedgerRepository(
                                 amountCents = updated.amountCents,
                                 type = updated.txType()
                             )
+                            if (appliedAccount != updated.accountName) {
+                                updated = updated.copy(accountName = appliedAccount)
+                                transactionDao.update(updated)
+                            }
                         }
                     }
 
-                    // If SMS provided exact remaining balance on a bank card, sync the account balance
+                    // If SMS/Bank push provided exact remaining balance on a bank card, sync the account balance
+                    // without overwriting an account explicitly chosen by the user.
                     val exactBalance = decision.mergedBalanceAfterCents
                     if (exactBalance != null) {
-                        syncExactBalanceIfAccountMatches(
-                            accountName = updated.accountName,
+                        val targetAccountForBalance = if (userEdits.editedAccount) normalizedMergedAccount else updated.accountName
+                        val syncedName = syncExactBalanceIfAccountMatches(
+                            accountName = targetAccountForBalance,
                             cardTail = updated.cardTail,
-                            platform = inferPlatformFromAccount(updated.accountName),
+                            platform = inferPlatformFromAccount(targetAccountForBalance),
                             exactBalanceCents = exactBalance
                         )
+                        if (!userEdits.editedAccount && syncedName != null && syncedName != updated.accountName) {
+                            updated = updated.copy(accountName = syncedName)
+                            transactionDao.update(updated)
+                        }
                     }
 
                     logCapture(
@@ -262,28 +371,48 @@ class LedgerRepository(
         )
     }
 
-    suspend fun updateTransaction(entity: TransactionEntity) {
+    suspend fun updateTransaction(entity: TransactionEntity) = captureMutex.withLock {
         transactionDao.update(entity.copy(confirmedByUser = true))
+        recordUserEditLocked(entity.id, editedType = true, editedAccount = true, editedCategory = true)
     }
 
-    suspend fun updateCategoryQuick(id: Long, category: String) {
+    suspend fun updateCategoryQuick(id: Long, category: String) = captureMutex.withLock {
         transactionDao.updateCategory(id, category)
+        recordUserEditLocked(id, editedCategory = true)
     }
 
-    suspend fun updateAccountQuick(id: Long, accountName: String) {
+    suspend fun updateAccountQuick(id: Long, accountName: String) = captureMutex.withLock {
         transactionDao.updateAccount(id, accountName)
+        recordUserEditLocked(id, editedAccount = true)
     }
 
-    suspend fun updateTypeQuick(id: Long, type: TransactionType) {
+    suspend fun updateTypeQuick(id: Long, type: TransactionType) = captureMutex.withLock {
         transactionDao.updateType(id, type.name)
+        recordUserEditLocked(id, editedType = true)
     }
 
-    suspend fun updateNoteQuick(id: Long, note: String) {
+    suspend fun updateNoteQuick(id: Long, note: String) = captureMutex.withLock {
         transactionDao.updateNote(id, note)
+    }
+
+    suspend fun markConfirmed(id: Long) = captureMutex.withLock {
+        transactionDao.markConfirmed(id)
+    }
+
+    suspend fun logUndoSuppressed(source: CaptureSource, packageOrSender: String, rawText: String, reason: String) {
+        logCapture(
+            source = source.name,
+            packageOrSender = packageOrSender,
+            rawText = rawText,
+            outcome = "UNDO_SUPPRESSED",
+            detail = reason,
+            linkedTransactionId = null
+        )
     }
 
     suspend fun deleteTransaction(id: Long): TransactionEntity? = captureMutex.withLock {
         val existing = transactionDao.getById(id) ?: return@withLock null
+        userEditsByTxId.remove(id)
         // Reverse account delta on delete
         val account = accountDao.findByName(existing.accountName)
         if (account != null) {
@@ -304,6 +433,7 @@ class LedgerRepository(
         val deleted = mutableListOf<TransactionEntity>()
         for (id in ids) {
             val existing = transactionDao.getById(id) ?: continue
+            userEditsByTxId.remove(id)
             val account = accountDao.findByName(existing.accountName)
             if (account != null) {
                 val reverseDelta = when (existing.txType()) {
@@ -334,22 +464,12 @@ class LedgerRepository(
     ): Boolean {
         val rows = transactionDao.getInRange(occurredAtMillis - windowMillis, occurredAtMillis + windowMillis)
         val cleanMerchant = merchant.trim()
-        val genericNames = setOf(
-            "", "微信转账", "微信支付", "微信收款", "微信转账收款", "微信转账退还",
-            "微信好友转账", "微信红包", "微信退款", "对方", "朋友"
-        )
         return rows.any { row ->
             if (row.amountCents != amountCents) return@any false
             val rowType = row.txType()
             val typeOk = rowType == type || setOf(rowType, type) == setOf(TransactionType.INCOME, TransactionType.REFUND)
             if (!typeOk) return@any false
-            val rowMerchant = row.merchant.trim()
-            cleanMerchant in genericNames ||
-                rowMerchant in genericNames ||
-                rowMerchant.equals(cleanMerchant, ignoreCase = true) ||
-                rowMerchant.contains(cleanMerchant, ignoreCase = true) ||
-                cleanMerchant.contains(rowMerchant, ignoreCase = true) ||
-                WeChatPaymentEnricher.isLikelyOcrNameTypo(rowMerchant, cleanMerchant)
+            TransactionDeduplicator.isSameOrGenericMerchant(row.merchant, cleanMerchant, allowOcrFuzzy = true)
         }
     }
 
@@ -453,7 +573,8 @@ class LedgerRepository(
                             balanceAfterCents = tx.balanceAfterCents,
                             occurredAtMillis = tx.occurredAtMillis,
                             confirmedByUser = true,
-                            rawSummary = tx.rawSummary
+                            rawSummary = tx.rawSummary,
+                            originChannels = tx.originChannel.trim()
                         )
                     )
                     insertedCount++
@@ -461,15 +582,23 @@ class LedgerRepository(
                 is DeduplicationDecision.MergeWithExisting -> {
                     val existing = transactionDao.getById(decision.existingId)
                     if (existing != null) {
-                        val normalizedMergedAccount = normalizeAccountName(decision.mergedAccountHint, existing.txPlatform())
+                        val resolvedPlatform = decision.mergedPlatform ?: existing.txPlatform()
+                        val resolvedType = decision.mergedType ?: existing.txType()
+                        val normalizedMergedAccount = normalizeAccountName(decision.mergedAccountHint, resolvedPlatform)
                         val mergedSources = (existing.sourceSet() + decision.addedSource)
                             .joinToString(",") { it.name }
+                        val mergedChannels = (existing.originChannelSet() + decision.addedOriginChannel.trim())
+                            .filter { it.isNotEmpty() }
+                            .joinToString(",")
                         transactionDao.update(
                             existing.copy(
+                                type = resolvedType.name,
+                                platform = resolvedPlatform.name,
                                 merchant = decision.mergedMerchant,
                                 accountName = normalizedMergedAccount,
                                 balanceAfterCents = decision.mergedBalanceAfterCents ?: existing.balanceAfterCents,
-                                captureSources = mergedSources
+                                captureSources = mergedSources,
+                                originChannels = mergedChannels
                             )
                         )
                         mergedCount++
@@ -618,23 +747,32 @@ class LedgerRepository(
                         cardTail = tx.cardTail,
                         occurredAtMillis = tx.occurredAtMillis,
                         confirmedByUser = true,
-                        rawSummary = tx.rawSummary
+                        rawSummary = tx.rawSummary,
+                        originChannels = tx.originChannel.trim()
                     )
                 )
             }
 
             for (merge in report.toMerge) {
                 val existingEntity = transactionDao.getById(merge.existingId) ?: continue
-                val normalizedMergedAccount = normalizeAccountName(merge.mergedAccountHint, existingEntity.txPlatform())
+                val resolvedPlatform = merge.mergedPlatform ?: existingEntity.txPlatform()
+                val resolvedType = merge.mergedType ?: existingEntity.txType()
+                val normalizedMergedAccount = normalizeAccountName(merge.mergedAccountHint, resolvedPlatform)
                 val mergedSources = (existingEntity.sourceSet() + merge.addedSource)
                     .joinToString(",") { it.name }
+                val mergedChannels = (existingEntity.originChannelSet() + merge.addedOriginChannel.trim())
+                    .filter { it.isNotEmpty() }
+                    .joinToString(",")
                 transactionDao.update(
                     existingEntity.copy(
+                        type = resolvedType.name,
+                        platform = resolvedPlatform.name,
                         merchant = merge.mergedMerchant,
                         accountName = normalizedMergedAccount,
                         tradeNo = merge.mergedTradeNo,
                         cardTail = merge.mergedCardTail,
-                        captureSources = mergedSources
+                        captureSources = mergedSources,
+                        originChannels = mergedChannels
                     )
                 )
             }
@@ -716,7 +854,7 @@ class LedgerRepository(
         cardTail: String?,
         platform: PaymentPlatform,
         exactBalanceCents: Long
-    ) {
+    ): String? {
         val account = accountDao.findByName(accountName)
             ?: cardTail?.let { accountDao.findByCardTail(it) }
             ?: run {
@@ -734,7 +872,9 @@ class LedgerRepository(
             }
         if (account != null) {
             accountDao.setBalance(account.id, exactBalanceCents)
+            return account.name
         }
+        return null
     }
 
     private fun normalizeAccountName(hint: String, platform: PaymentPlatform): String {

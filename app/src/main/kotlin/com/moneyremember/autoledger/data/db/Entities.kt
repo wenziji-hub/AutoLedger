@@ -1,5 +1,6 @@
 package com.moneyremember.autoledger.data.db
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
@@ -33,7 +34,9 @@ data class TransactionEntity(
     val occurredAtMillis: Long,
     val createdAtMillis: Long = System.currentTimeMillis(),
     val confirmedByUser: Boolean = false,
-    val rawSummary: String = ""
+    val rawSummary: String = "",
+    @ColumnInfo(defaultValue = "")
+    val originChannels: String = ""
 ) {
     fun txType(): TransactionType = runCatching { TransactionType.valueOf(type) }.getOrDefault(TransactionType.EXPENSE)
 
@@ -42,6 +45,12 @@ data class TransactionEntity(
     fun sourceSet(): Set<CaptureSource> = captureSources
         .split(",")
         .mapNotNull { token -> runCatching { CaptureSource.valueOf(token.trim()) }.getOrNull() }
+        .toSet()
+
+    fun originChannelSet(): Set<String> = originChannels
+        .split(",")
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
         .toSet()
 
     fun toSnapshot(): ExistingRecordSnapshot = ExistingRecordSnapshot(
@@ -55,7 +64,8 @@ data class TransactionEntity(
         cardTail = cardTail,
         balanceAfterCents = balanceAfterCents,
         occurredAtMillis = occurredAtMillis,
-        sources = sourceSet()
+        sources = sourceSet(),
+        originChannels = originChannelSet()
     )
 }
 

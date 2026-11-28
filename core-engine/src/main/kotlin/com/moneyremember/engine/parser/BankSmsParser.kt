@@ -1,6 +1,7 @@
 package com.moneyremember.engine.parser
 
 import com.moneyremember.engine.model.CaptureSource
+import com.moneyremember.engine.model.OriginChannels
 import com.moneyremember.engine.model.ParsedTransaction
 import com.moneyremember.engine.model.PaymentPlatform
 import com.moneyremember.engine.model.RawSmsEvent
@@ -35,7 +36,7 @@ object BankSmsParser {
     )
 
     private val smsMerchantRegexes = listOf(
-        Regex("""(?:在|于)([^\s,，。；;]{2,20}?)(?:消费|支出|支付|刷卡|扣款)"""),
+        Regex("""(?:在|于)([^在于\s,，。；;]{2,20}?)(?:消费|支出|支付|刷卡|扣款)"""),
         Regex("""(?:对方户名|收款方|商户|附言|摘要)[:：\s]*([^\s,，。；;]+)""")
     )
 
@@ -66,7 +67,8 @@ object BankSmsParser {
             balanceAfterCents = balanceAfterCents,
             occurredAtMillis = event.timestampMillis,
             confidence = 0.90f,
-            rawSummary = body.take(160)
+            rawSummary = body.take(160),
+            originChannel = if (sourceOverride == CaptureSource.BANK_SMS) OriginChannels.BANK_SMS else ""
         )
     }
 
@@ -85,6 +87,7 @@ object BankSmsParser {
         return raw
             .removePrefix("中国")
             .replace("邮政储蓄银行", "邮储银行")
+            .replace("工银e生活", "工商银行")
             .replace("工银", "工商银行")
             .replace("招行信用卡", "招商银行信用卡")
             .replace("建行龙卡", "建设银行信用卡")
@@ -135,9 +138,15 @@ object BankSmsParser {
         type: TransactionType
     ): String {
         for (regex in smsMerchantRegexes) {
-            val candidate = regex.find(body)?.groupValues?.getOrNull(1)?.trim()
-            if (!candidate.isNullOrBlank() && candidate.length >= 2) {
-                return candidate
+            for (match in regex.findAll(body)) {
+                val candidate = match.groupValues.getOrNull(1)?.trim()
+                if (!candidate.isNullOrBlank() &&
+                    candidate.length >= 2 &&
+                    !AmountExtractor.isDateLikeMerchantCandidate(candidate) &&
+                    !AmountExtractor.isBankCardMerchantPlaceholder(candidate)
+                ) {
+                    return candidate
+                }
             }
         }
         if (type == TransactionType.INCOME && (body.contains("工资") || body.contains("代发"))) {

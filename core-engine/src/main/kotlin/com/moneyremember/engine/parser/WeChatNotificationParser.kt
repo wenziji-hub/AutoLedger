@@ -1,6 +1,7 @@
 package com.moneyremember.engine.parser
 
 import com.moneyremember.engine.model.CaptureSource
+import com.moneyremember.engine.model.OriginChannels
 import com.moneyremember.engine.model.ParsedTransaction
 import com.moneyremember.engine.model.PaymentPlatform
 import com.moneyremember.engine.model.RawNotificationEvent
@@ -32,13 +33,13 @@ object WeChatNotificationParser {
         "微信支付收款", "收款到账", "收款成功", "已收款", "你已收款", "已收钱", "你已收钱",
         "已存入零钱", "存入零钱", "收到转账", "向你转账", "向你付款", "二维码收款",
         "收款助手", "收款商业版", "收到一笔收款", "零钱通收益", "赞赏到账", "群收款",
-        "顾客付款", "收款金额", "收款", "到账"
+        "顾客付款", "收款金额", "收款", "到账", "入账"
     )
 
     private val expenseKeywords = listOf(
         "微信支付凭证", "微信支付扣款", "已支付", "付款成功", "支付成功",
         "扣款通知", "扣费通知", "自动扣费", "自动扣款", "免密支付",
-        "乘车码", "向", "消费", "亲属卡", "付款金额", "付款", "支出", "微信支付"
+        "乘车码", "向", "消费", "刷卡", "亲属卡", "付款金额", "付款", "支出", "微信支付"
     )
 
     private val merchantPatterns = listOf(
@@ -46,7 +47,7 @@ object WeChatNotificationParser {
         Regex("""(?:收款方|商户名称|商户全称|商户|商家)[:：\s]*([^\s,，。；;！!]+)"""),
         Regex("""向([^\s,，。；;]{1,24}?)(?:付款|支付|转账)"""),
         Regex("""([^\s:：,，]{1,20}?)(?:向你转账|向你付款)"""),
-        Regex("""(?:在|于)([^\s,，。；;]{1,24}?)(?:消费|支付|付款|扣款)"""),
+        Regex("""(?:在|于)([^在于\s,，。；;]{1,24}?)(?:消费|支付|付款|扣款)"""),
         Regex("""([^\s:：,，]{1,20})(?:自动扣费|免密支付|扣款|乘车码)""")
     )
 
@@ -109,14 +110,22 @@ object WeChatNotificationParser {
             title.contains("服务通知") ||
             title.contains("收款助手") ||
             title.contains("收款商业版") ||
-            title == "应用内通知" ||
             title == "无障碍播报"
-        val hasOfficialPrefix = strippedLine.startsWith("微信支付") ||
-            strippedLine.startsWith("微信收款") ||
-            strippedLine.startsWith("收款助手") ||
-            strippedLine.startsWith("收款商业版") ||
-            strippedLine.startsWith("服务通知")
-        val isBundledGenericTitle = title.isBlank() || title == "微信"
+        val isA11yFallbackTitle = title == "应用内通知" || title == "无障碍播报"
+        // OEM heads-up banners sometimes prepend app name ("微信 服务通知: ...") before the official sender
+        val strippedForOfficialCheck = if (isA11yFallbackTitle && strippedLine.startsWith("微信") &&
+            !strippedLine.startsWith("微信支付") && !strippedLine.startsWith("微信收款")
+        ) {
+            strippedLine.removePrefix("微信").trimStart(':', '：', ' ', '\t')
+        } else {
+            strippedLine
+        }
+        val hasOfficialPrefix = strippedForOfficialCheck.startsWith("微信支付") ||
+            strippedForOfficialCheck.startsWith("微信收款") ||
+            strippedForOfficialCheck.startsWith("收款助手") ||
+            strippedForOfficialCheck.startsWith("收款商业版") ||
+            strippedForOfficialCheck.startsWith("服务通知")
+        val isBundledGenericTitle = title.isBlank() || title == "微信" || title == "应用内通知"
         val isPersonalChatMessage = !isOfficialTitle && !hasOfficialPrefix && (
             !isBundledGenericTitle ||
                 Regex("""^[^:：\n]{1,28}\s*[:：]""").containsMatchIn(strippedLine)
@@ -127,8 +136,10 @@ object WeChatNotificationParser {
             hasOfficialPrefix ||
             normalized.contains("微信支付") ||
             normalized.contains("微信收款") ||
+            normalized.contains("服务通知") ||
             normalized.contains("收款") ||
             normalized.contains("收钱") ||
+            normalized.contains("入账") ||
             normalized.contains("已支付") ||
             normalized.contains("扣款") ||
             normalized.contains("扣费") ||
@@ -214,6 +225,26 @@ object WeChatNotificationParser {
         val cardTail = AmountExtractor.extractCardTail(normalized)
         val tradeNo = AmountExtractor.extractTradeNo(normalized)
 
+        val isCollectAssistant = title.contains("收款助手") || title.contains("收款商业版") ||
+            strippedForOfficialCheck.startsWith("收款助手") || strippedForOfficialCheck.startsWith("收款商业版")
+        val isServiceNotice = title.contains("服务通知") || strippedForOfficialCheck.startsWith("服务通知")
+
+        val originChannel = when {
+            title == "应用内通知" -> if (isServiceNotice) {
+                "${OriginChannels.a11yToast(PACKAGE_WECHAT)}:service_notice"
+            } else {
+                OriginChannels.a11yToast(PACKAGE_WECHAT)
+            }
+            title == "无障碍播报" -> if (isServiceNotice) {
+                "${OriginChannels.a11yAnnounce(PACKAGE_WECHAT)}:service_notice"
+            } else {
+                OriginChannels.a11yAnnounce(PACKAGE_WECHAT)
+            }
+            isCollectAssistant -> OriginChannels.walletNotif(PACKAGE_WECHAT, "collect_assistant")
+            isServiceNotice -> OriginChannels.walletNotif(PACKAGE_WECHAT, "service_notice")
+            else -> OriginChannels.walletNotif(PACKAGE_WECHAT, "wechat_pay")
+        }
+
         return ParsedTransaction(
             amountCents = amountCents,
             type = type,
@@ -225,18 +256,22 @@ object WeChatNotificationParser {
             cardTail = cardTail,
             occurredAtMillis = timestampMillis,
             confidence = 0.93f,
-            rawSummary = normalized.take(160)
+            rawSummary = normalized.take(160),
+            originChannel = originChannel
         )
     }
 
     private fun extractMerchant(title: String, combined: String, type: TransactionType): String {
         for (pattern in merchantPatterns) {
-            val match = pattern.find(combined)
-            val candidate = match?.groupValues?.getOrNull(1)?.trim()
-            if (!candidate.isNullOrBlank() &&
-                candidate !in listOf("微信支付", "微信", "服务通知", "零钱", "微信收款助手", "收款助手")
-            ) {
-                return candidate
+            for (match in pattern.findAll(combined)) {
+                val candidate = match.groupValues.getOrNull(1)?.trim()
+                if (!candidate.isNullOrBlank() &&
+                    candidate !in listOf("微信支付", "微信", "服务通知", "零钱", "微信收款助手", "收款助手") &&
+                    !AmountExtractor.isBankCardMerchantPlaceholder(candidate) &&
+                    !AmountExtractor.isDateLikeMerchantCandidate(candidate)
+                ) {
+                    return candidate
+                }
             }
         }
         return when (type) {
@@ -275,9 +310,7 @@ object WeChatNotificationParser {
     }
 
     private fun extractAccountHint(text: String, type: TransactionType): String {
-        Regex("""([^\s:：,，(（]{2,10}银行(?:储蓄卡|信用卡|借记卡)?\s*[（(]?\d{4}[)）]?)""").find(text)?.let {
-            return it.groupValues[1]
-        }
+        AmountExtractor.extractBankAccountHint(text)?.let { return it }
         return when {
             text.contains("零钱通") -> "微信零钱通"
             text.contains("分付") -> "微信分付"

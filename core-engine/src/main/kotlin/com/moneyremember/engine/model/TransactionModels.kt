@@ -29,6 +29,66 @@ enum class CaptureSource(val label: String) {
     MANUAL("手动记账")
 }
 
+object OriginChannels {
+    const val BANK_SMS = "bank_sms"
+    const val WECHAT_SERVICE_CARD = "wechat_service_card"
+    const val WECHAT_WALLET_DETAIL = "wechat_wallet_detail"
+
+    const val PREFIX_SMS_NOTIF = "sms_notif:"
+    const val PREFIX_BANK_NOTIF = "bank_notif:"
+    const val PREFIX_CARD_RAIL_NOTIF = "card_rail_notif:"
+    const val PREFIX_CARD_RAIL_SCREEN = "card_rail_screen:"
+    const val PREFIX_MERCHANT_NOTIF = "merchant_notif:"
+    const val PREFIX_MERCHANT_SCREEN = "merchant_screen:"
+    const val PREFIX_WALLET_NOTIF = "wallet_notif:"
+    const val PREFIX_WALLET_SCREEN = "wallet_screen:"
+    const val PREFIX_WALLET_OCR = "wallet_ocr:"
+    const val PREFIX_WALLET_CHAT = "wallet_chat:"
+    const val PREFIX_A11Y_TOAST = "a11y_toast:"
+    const val PREFIX_A11Y_ANNOUNCE = "a11y_announce:"
+    const val PREFIX_BILL_IMPORT = "bill_import:"
+
+    fun smsNotif(pkg: String): String = "$PREFIX_SMS_NOTIF$pkg"
+    fun bankNotif(pkg: String): String = "$PREFIX_BANK_NOTIF$pkg"
+    fun cardRailNotif(pkg: String): String = "$PREFIX_CARD_RAIL_NOTIF$pkg"
+    fun cardRailScreen(pkg: String): String = "$PREFIX_CARD_RAIL_SCREEN$pkg"
+    fun merchantNotif(pkg: String): String = "$PREFIX_MERCHANT_NOTIF$pkg"
+    fun merchantScreen(pkg: String): String = "$PREFIX_MERCHANT_SCREEN$pkg"
+    fun walletNotif(pkg: String, subChannel: String = ""): String =
+        if (subChannel.isBlank()) "$PREFIX_WALLET_NOTIF$pkg" else "$PREFIX_WALLET_NOTIF$pkg:$subChannel"
+    fun walletScreen(pkg: String): String = "$PREFIX_WALLET_SCREEN$pkg"
+    fun walletOcr(pkg: String): String = "$PREFIX_WALLET_OCR$pkg"
+    fun walletChat(pkg: String): String = "$PREFIX_WALLET_CHAT$pkg"
+    fun a11yToast(pkg: String): String = "$PREFIX_A11Y_TOAST$pkg"
+    fun a11yAnnounce(pkg: String): String = "$PREFIX_A11Y_ANNOUNCE$pkg"
+    fun billImport(platform: PaymentPlatform): String = "$PREFIX_BILL_IMPORT${platform.name.lowercase()}"
+
+    fun isBankChannel(channel: String): Boolean =
+        channel == BANK_SMS ||
+            channel.startsWith(PREFIX_SMS_NOTIF) ||
+            channel.startsWith(PREFIX_BANK_NOTIF)
+
+    fun isCardRailChannel(channel: String): Boolean =
+        channel.startsWith(PREFIX_CARD_RAIL_NOTIF) ||
+            channel.startsWith(PREFIX_CARD_RAIL_SCREEN)
+
+    fun isMerchantAppChannel(channel: String): Boolean =
+        channel.startsWith(PREFIX_MERCHANT_NOTIF) ||
+            channel.startsWith(PREFIX_MERCHANT_SCREEN)
+
+    fun isWalletChannel(channel: String): Boolean =
+        channel.startsWith(PREFIX_WALLET_NOTIF) ||
+            channel.startsWith(PREFIX_WALLET_SCREEN) ||
+            channel.startsWith(PREFIX_WALLET_OCR) ||
+            channel.startsWith(PREFIX_WALLET_CHAT) ||
+            channel == WECHAT_SERVICE_CARD ||
+            channel == WECHAT_WALLET_DETAIL
+
+    fun isToastOrAnnounceChannel(channel: String): Boolean =
+        channel.startsWith(PREFIX_A11Y_TOAST) ||
+            channel.startsWith(PREFIX_A11Y_ANNOUNCE)
+}
+
 data class RawNotificationEvent(
     val packageName: String,
     val title: String,
@@ -64,7 +124,8 @@ data class ParsedTransaction(
     val balanceAfterCents: Long? = null,
     val occurredAtMillis: Long,
     val confidence: Float = 0.9f,
-    val rawSummary: String = ""
+    val rawSummary: String = "",
+    val originChannel: String = ""
 )
 
 data class CategoryRule(
@@ -85,7 +146,8 @@ data class ExistingRecordSnapshot(
     val cardTail: String? = null,
     val balanceAfterCents: Long? = null,
     val occurredAtMillis: Long,
-    val sources: Set<CaptureSource> = emptySet()
+    val sources: Set<CaptureSource> = emptySet(),
+    val originChannels: Set<String> = emptySet()
 )
 
 sealed class DeduplicationDecision {
@@ -99,7 +161,10 @@ sealed class DeduplicationDecision {
         val mergedCardTail: String?,
         val mergedBalanceAfterCents: Long?,
         val addedSource: CaptureSource,
-        val reason: String
+        val reason: String,
+        val mergedPlatform: PaymentPlatform? = null,
+        val mergedType: TransactionType? = null,
+        val addedOriginChannel: String = ""
     ) : DeduplicationDecision()
 
     data class IgnoreDuplicate(

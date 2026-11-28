@@ -1,6 +1,7 @@
 package com.moneyremember.engine.parser
 
 import com.moneyremember.engine.model.CaptureSource
+import com.moneyremember.engine.model.OriginChannels
 import com.moneyremember.engine.model.ParsedTransaction
 import com.moneyremember.engine.model.PaymentPlatform
 import com.moneyremember.engine.model.RawAccessibilityEvent
@@ -206,14 +207,24 @@ object AccessibilityScreenParser {
 
         val parsed = when (event.packageName) {
             PACKAGE_WECHAT -> parseWeChatScreen(tokens, joined, event.timestampMillis, clsSimple, captureSource, allowHistoricalReentry)
-            PACKAGE_ALIPAY -> parseAlipayScreen(tokens, joined, event.timestampMillis)
+            PACKAGE_ALIPAY -> parseAlipayScreen(tokens, joined, event.timestampMillis, allowHistoricalReentry)
             PACKAGE_UNIONPAY -> parseGenericPayScreen(tokens, joined, PaymentPlatform.UNIONPAY, "云闪付", event.timestampMillis)
             PACKAGE_MEITUAN -> parseGenericPayScreen(tokens, joined, PaymentPlatform.MEITUAN, "美团支付", event.timestampMillis)
             PACKAGE_JD -> parseGenericPayScreen(tokens, joined, PaymentPlatform.JD_PAY, "京东支付", event.timestampMillis)
             PACKAGE_PDD -> parseGenericPayScreen(tokens, joined, PaymentPlatform.OTHER, "拼多多", event.timestampMillis)
             else -> null
         }
-        return parsed?.copy(captureSource = captureSource)
+        val originChannel = when (event.packageName) {
+            PACKAGE_WECHAT -> if (captureSource == CaptureSource.OCR) {
+                OriginChannels.walletOcr(PACKAGE_WECHAT)
+            } else {
+                OriginChannels.walletScreen(PACKAGE_WECHAT)
+            }
+            PACKAGE_ALIPAY -> OriginChannels.walletScreen(PACKAGE_ALIPAY)
+            PACKAGE_UNIONPAY -> OriginChannels.cardRailScreen(PACKAGE_UNIONPAY)
+            else -> OriginChannels.merchantScreen(event.packageName)
+        }
+        return parsed?.copy(captureSource = captureSource, originChannel = originChannel)
     }
 
     /**
@@ -771,7 +782,12 @@ object AccessibilityScreenParser {
         return null
     }
 
-    private fun parseAlipayScreen(tokens: List<String>, joined: String, timestampMillis: Long): ParsedTransaction? {
+    private fun parseAlipayScreen(
+        tokens: List<String>,
+        joined: String,
+        timestampMillis: Long,
+        allowHistoricalReentry: Boolean = false
+    ): ParsedTransaction? {
         val recipientAcceptedYourTransfer = tokens.any {
             it.contains("对方已收款") || it.contains("对方已收钱") || it.contains("已被领取") || it.contains("已被接收")
         }
@@ -812,6 +828,19 @@ object AccessibilityScreenParser {
             else -> TransactionType.EXPENSE
         }
 
+        // Extract embedded timestamp on Alipay 账单详情 so viewing old bills (>30 min) never duplicates,
+        // and viewing a recent bill stamps its exact transaction timestamp for clean dedup against notifications!
+        val embeddedTimeStr = when (type) {
+            TransactionType.REFUND -> findValueAfterKeys(tokens, listOf("退款时间", "支付时间", "付款时间", "创建时间", "交易时间"))
+            TransactionType.INCOME -> findValueAfterKeys(tokens, listOf("收款时间", "到账时间", "创建时间", "交易时间"))
+            else -> findValueAfterKeys(tokens, listOf("支付时间", "付款时间", "创建时间", "交易时间"))
+        }
+        val embeddedMillis = embeddedTimeStr?.let { parseEmbeddedDateTimeMillis(it) }
+            ?: if (isBillDetail) tokens.asReversed().firstNotNullOfOrNull { parseEmbeddedDateTimeMillis(it) } else null
+        if (embeddedMillis != null && !allowHistoricalReentry && (timestampMillis - embeddedMillis) > 30 * 60 * 1000L) {
+            return null
+        }
+
         val tradeNo = findValueAfterKeys(tokens, listOf("订单号", "交易订单号", "商户订单号"))
             ?: AmountExtractor.extractTradeNo(joined)
 
@@ -840,7 +869,7 @@ object AccessibilityScreenParser {
             accountHint = accountHint,
             tradeNo = tradeNo,
             cardTail = cardTail,
-            occurredAtMillis = timestampMillis,
+            occurredAtMillis = embeddedMillis ?: timestampMillis,
             confidence = if (tradeNo != null) 0.98f else 0.95f,
             rawSummary = tokens.take(10).joinToString(" | ").take(160)
         )

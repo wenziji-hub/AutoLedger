@@ -2,6 +2,7 @@ package com.moneyremember.engine.parser
 
 import com.moneyremember.engine.model.CaptureSource
 import com.moneyremember.engine.model.MoneyFormat
+import com.moneyremember.engine.model.OriginChannels
 import com.moneyremember.engine.model.ParsedTransaction
 import com.moneyremember.engine.model.PaymentPlatform
 import com.moneyremember.engine.model.RawAccessibilityEvent
@@ -149,7 +150,8 @@ object WeChatWalletDetailParser {
                         balanceAfterCents = rowBalance,
                         occurredAtMillis = rowTimestamp,
                         confidence = 0.99f,
-                        rawSummary = "零钱明细 | $title | $sign${MoneyFormat.formatYuan(amountCents, false)}"
+                        rawSummary = "零钱明细 | $title | $sign${MoneyFormat.formatYuan(amountCents, false)}",
+                        originChannel = OriginChannels.WECHAT_WALLET_DETAIL
                     )
                 )
             }

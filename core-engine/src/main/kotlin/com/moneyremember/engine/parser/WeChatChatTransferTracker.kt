@@ -1,6 +1,7 @@
 package com.moneyremember.engine.parser
 
 import com.moneyremember.engine.model.CaptureSource
+import com.moneyremember.engine.model.OriginChannels
 import com.moneyremember.engine.model.ParsedTransaction
 import com.moneyremember.engine.model.PaymentPlatform
 import com.moneyremember.engine.model.TransactionType
@@ -894,6 +895,12 @@ class WeChatChatTransferTracker(
             TransactionType.TRANSFER -> "微信转账"
         }
 
+        val originChannel = if (source == CaptureSource.NOTIFICATION) {
+            OriginChannels.walletNotif(AccessibilityScreenParser.PACKAGE_WECHAT, "chat_transfer_notif")
+        } else {
+            OriginChannels.walletChat(AccessibilityScreenParser.PACKAGE_WECHAT)
+        }
+
         val tx = ParsedTransaction(
             amountCents = amountCents,
             type = type,
@@ -906,7 +913,8 @@ class WeChatChatTransferTracker(
             cardTail = cardTail,
             occurredAtMillis = now,
             confidence = 0.96f,
-            rawSummary = "$reason | $merchant | ¥${"%.2f".format(amountCents / 100.0)}"
+            rawSummary = "$reason | $merchant | ¥${"%.2f".format(amountCents / 100.0)}",
+            originChannel = originChannel
         )
         return ChatTransferMatch(tx, reason)
     }

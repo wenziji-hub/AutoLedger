@@ -30,6 +30,7 @@ class BankSmsParserTest {
         assertEquals(CaptureSource.BANK_SMS, tx.captureSource)
         assertEquals("1234", tx.cardTail)
         assertEquals(560020L, tx.balanceAfterCents)
+        assertEquals("微信支付(财付通)", tx.merchant)
     }
 
     @Test

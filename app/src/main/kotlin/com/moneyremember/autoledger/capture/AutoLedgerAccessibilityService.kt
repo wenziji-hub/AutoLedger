@@ -2,6 +2,7 @@ package com.moneyremember.autoledger.capture
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
+import android.app.Notification
 import android.graphics.Rect
 import android.os.Build
 import android.os.Handler
@@ -9,8 +10,8 @@ import android.os.Looper
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import com.moneyremember.autoledger.AutoLedgerApp
+import com.moneyremember.engine.dedup.IncomingNotificationPacket
 import com.moneyremember.engine.model.RawAccessibilityEvent
-import com.moneyremember.engine.model.RawNotificationEvent
 import com.moneyremember.engine.parser.AccessibilityScreenParser
 import com.moneyremember.engine.parser.LauncherScreenMode
 import com.moneyremember.engine.parser.ScreenNodeInfo
@@ -146,6 +147,7 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
                 lastTransferAcceptPendingAtMillis = 0L
                 cancelPendingOcr()
                 AutoLedgerApp.instance.captureCoordinator.onWeChatWindowChanged()
+                AutoLedgerApp.instance.captureCoordinator.onWindowActivityChanged(pkg, rawClass)
             }
             currentActivityPackage = pkg
             currentActivityClass = rawClass
@@ -170,10 +172,24 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
             rawClass
         }
 
-        // 1. Immediate capture of in-app Toast / notification banners & screen-reader spoken announcements (TYPE_ANNOUNCEMENT)
+        // 1. Immediate capture of in-app Toast / notification banners & screen-reader spoken announcements (TYPE_ANNOUNCEMENT),
+        //    routed through the shared NotificationEventDeduplicator so repeated OEM banners/announcements or re-posted
+        //    notifications are deduplicated before ever reaching parsers or SQLite.
         if (event.eventType == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED ||
             event.eventType == AccessibilityEvent.TYPE_ANNOUNCEMENT
         ) {
+            val parcelableNotif = if (event.eventType == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED) {
+                event.parcelableData as? Notification
+            } else {
+                null
+            }
+            // Avoid double-capturing status-bar Notifications that NotificationListenerService already receives cleanly
+            if (parcelableNotif != null && PaymentNotificationListenerService.isConnected.value) {
+                return
+            }
+            if (parcelableNotif != null && (parcelableNotif.flags and Notification.FLAG_ONGOING_EVENT) != 0) {
+                return
+            }
             val eventTexts = buildList {
                 event.text?.forEach { t ->
                     val s = t?.toString()?.trim()
@@ -182,16 +198,35 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
                 val desc = event.contentDescription?.toString()?.trim()
                 if (!desc.isNullOrEmpty() && desc !in this) add(desc)
             }
-            if (eventTexts.isNotEmpty()) {
-                val isAnnouncement = event.eventType == AccessibilityEvent.TYPE_ANNOUNCEMENT
-                AutoLedgerApp.instance.captureCoordinator.onNotificationReceived(
-                    RawNotificationEvent(
-                        packageName = pkg,
-                        title = if (isAnnouncement) "无障碍播报" else "应用内通知",
-                        content = eventTexts.joinToString(" "),
-                        timestampMillis = now
-                    )
+            val packet = if (parcelableNotif != null) {
+                val notifTitle = parcelableNotif.extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
+                val isSummary = (parcelableNotif.flags and Notification.FLAG_GROUP_SUMMARY) != 0
+                PaymentNotificationListenerService.buildPacketFromNotification(
+                    packageName = pkg,
+                    notification = parcelableNotif,
+                    notificationKey = "a11y_notif:$pkg:${if (isSummary) "summary" else "item"}:$notifTitle",
+                    groupKey = parcelableNotif.group.orEmpty(),
+                    postTimeMillis = now,
+                    fallbackTitle = "应用内通知",
+                    fallbackText = eventTexts.joinToString(" "),
+                    postTimeIsSynthetic = true
                 )
+            } else if (eventTexts.isNotEmpty()) {
+                val isAnnouncement = event.eventType == AccessibilityEvent.TYPE_ANNOUNCEMENT
+                IncomingNotificationPacket(
+                    packageName = pkg,
+                    notificationKey = if (isAnnouncement) "a11y_announce:$pkg" else "a11y_toast:$pkg",
+                    postTimeMillis = now,
+                    whenMillis = 0L,
+                    title = if (isAnnouncement) "无障碍播报" else "应用内通知",
+                    primaryText = eventTexts.joinToString(" "),
+                    isEphemeralBanner = true
+                )
+            } else {
+                null
+            }
+            if (packet != null) {
+                AutoLedgerApp.instance.captureCoordinator.onNotificationPacketReceived(packet)
             }
             return
         }
@@ -204,6 +239,9 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
                     lastChatScrollAtMillis = now
                     scheduleThrottledScan(pkg, effectiveClass, null)
                 } else if (isWeChatAsyncPayOrWalletActivity(effectiveClass)) {
+                    if (AutoLedgerApp.instance.captureCoordinator.isWalletDetailSyncEnabledFast()) {
+                        lastWindowCapturedAtMillis = 0L
+                    }
                     scheduleThrottledScan(pkg, effectiveClass, null)
                 }
             }
@@ -498,12 +536,16 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
                 // IMPORTANT: Do NOT set lastWindowCapturedAtMillis on a pre-payment password sheet,
                 // because WeChat Kinda swaps password sheet -> "支付成功" inside the SAME UIPageFragmentActivity!
                 var isCurrentlyPrePaymentSheet = false
+                if (AccessibilityScreenParser.isPrePaymentBlockerScreen(collectedTexts)) {
+                    isCurrentlyPrePaymentSheet = true
+                    lastWindowCapturedAtMillis = 0L
+                    AutoLedgerApp.instance.captureCoordinator.onPrePaymentSheetObserved()
+                }
                 if (packageName == AccessibilityScreenParser.PACKAGE_WECHAT && isKindaOcrWhitelistedActivity(activeClass)) {
                     if (AccessibilityScreenParser.isTransferAcceptPendingScreen(collectedTexts)) {
                         lastTransferAcceptPendingAtMillis = now
                         AutoLedgerApp.instance.captureCoordinator.onWeChatRemittancePageVisited(clickedInside = false)
                     }
-                    isCurrentlyPrePaymentSheet = AccessibilityScreenParser.isPrePaymentBlockerScreen(collectedTexts)
                     val capturedByA11y = !isCurrentlyPrePaymentSheet && (
                         WeChatWalletDetailParser.parse(rawEvent) != null ||
                             WeChatBalanceParser.parse(rawEvent).isNotEmpty() ||
@@ -959,7 +1001,7 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val OCR_MIN_INTERVAL_MS = 650L
-        private const val WINDOW_CAPTURED_COOLDOWN_MS = 4_000L
+        private const val WINDOW_CAPTURED_COOLDOWN_MS = 60_000L
 
         private val dedupResetGeneration = java.util.concurrent.atomic.AtomicLong(0L)
 

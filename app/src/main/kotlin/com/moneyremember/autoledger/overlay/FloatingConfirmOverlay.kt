@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -31,10 +32,14 @@ import com.moneyremember.autoledger.data.db.TransactionEntity
 import com.moneyremember.autoledger.data.repository.LedgerRepository
 import com.moneyremember.engine.model.MoneyFormat
 import com.moneyremember.engine.model.TransactionType
+import com.moneyremember.engine.overlay.OverlayDisplaySnapshot
+import com.moneyremember.engine.overlay.OverlayUpdateReducer
+import com.moneyremember.engine.overlay.OverlayUserEdits
 import com.moneyremember.engine.rules.AutoCategorizer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -48,9 +53,24 @@ class FloatingConfirmOverlay(
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // Strict FIFO serialization for overlay DB actions so rapid taps / persist-backs / confirm / undo never race
+    private val dbActions = Channel<suspend () -> Unit>(Channel.UNLIMITED)
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
 
+    init {
+        scope.launch {
+            for (action in dbActions) {
+                runCatching { action() }
+            }
+        }
+    }
+
+    private fun enqueueDbAction(action: suspend () -> Unit) {
+        dbActions.trySend(action)
+    }
+
     private var currentView: View? = null
+    private var currentHolder: OverlayViewHolder? = null
     private var currentTx: TransactionEntity? = null
     private var countdownRunnable: Runnable? = null
     private var remainingMs: Long = 5000L
@@ -79,7 +99,8 @@ class FloatingConfirmOverlay(
                 totalMs = (timeoutSeconds.coerceIn(3, 15)) * 1000L
                 remainingMs = totalMs
 
-                val card = buildOverlayView(entity)
+                val holder = buildOverlayView(entity)
+                val card = holder.rootView
                 val params = WindowManager.LayoutParams(
                     WindowManager.LayoutParams.MATCH_PARENT,
                     WindowManager.LayoutParams.WRAP_CONTENT,
@@ -98,15 +119,18 @@ class FloatingConfirmOverlay(
                     card.translationY = -dp(20).toFloat()
                     windowManager.addView(card, params)
                     currentView = card
+                    currentHolder = holder
                     activeVisible = true
                     card.animate()
                         .alpha(1f)
                         .translationY(0f)
                         .setDuration(220L)
                         .start()
-                    startCountdown(card)
+                    startCountdown(holder.progressBar)
                 } catch (_: Exception) {
                     currentView = null
+                    currentHolder = null
+                    currentTx = null
                     activeVisible = false
                     postFallbackNotification(entity)
                 }
@@ -119,10 +143,60 @@ class FloatingConfirmOverlay(
         }
     }
 
+    /**
+     * Updates the currently visible overlay IN-PLACE when a trailing multi-platform notification
+     * enriches the same transaction record. Never removes/re-adds the overlay window, never replays
+     * the top slide-in animation, never resets user interaction state, and preserves any field
+     * the user already edited on the overlay.
+     */
     fun updateIfShowing(updated: TransactionEntity) {
         mainHandler.post {
-            if (currentTx?.id == updated.id && currentView != null) {
-                show(updated, (totalMs / 1000L).toInt().coerceAtLeast(4))
+            val holder = currentHolder ?: return@post
+            if (currentView == null || holder.tx.id != updated.id) return@post
+
+            val plan = OverlayUpdateReducer.computeInPlaceUpdate(
+                current = holder.tx.toOverlaySnapshot(),
+                incoming = updated.toOverlaySnapshot(),
+                userEdits = holder.userEdits
+            ) ?: return@post
+
+            val resolved = plan.resolved
+            val mergedEntity = updated.copy(
+                type = resolved.type.name,
+                accountName = resolved.accountName,
+                category = resolved.category
+            )
+            holder.tx = mergedEntity
+            currentTx = mergedEntity
+
+            if (plan.updateBadge) {
+                holder.badgeView.text = formatBadgeText(mergedEntity)
+            }
+            if (plan.updateMerchant) {
+                holder.merchantView.text = mergedEntity.merchant
+            }
+            if (plan.updateAccount) {
+                holder.accountView.text = "${mergedEntity.accountName}  ›  切换账户"
+            }
+            if (plan.updateTypeAndAmount) {
+                holder.refreshTypeAndAmountStyle()
+            }
+            if (plan.rebuildCategoryChips) {
+                holder.rebuildCategoryChips()
+            } else if (plan.updateCategorySelection) {
+                holder.updateCategorySelectionInPlace()
+            }
+
+            // If a concurrent background merge overwrote a field the user already edited on this overlay,
+            // re-apply the user's explicit selection in FIFO order so SQLite stays consistent with the overlay UI.
+            if (plan.persistUserTypeBack) {
+                enqueueDbAction { repository.updateTypeQuick(mergedEntity.id, resolved.type) }
+            }
+            if (plan.persistUserAccountBack) {
+                enqueueDbAction { repository.updateAccountQuick(mergedEntity.id, resolved.accountName) }
+            }
+            if (plan.persistUserCategoryBack) {
+                enqueueDbAction { repository.updateCategoryQuick(mergedEntity.id, resolved.category) }
             }
         }
     }
@@ -135,24 +209,25 @@ class FloatingConfirmOverlay(
         countdownRunnable?.let { mainHandler.removeCallbacks(it) }
         countdownRunnable = null
         currentView?.let { view ->
+            runCatching { view.animate().cancel() }
             runCatching { windowManager.removeViewImmediate(view) }
         }
         currentView = null
+        currentHolder = null
         currentTx = null
         if (!keepVisibleFlag) {
             activeVisible = false
         }
     }
 
-    private fun startCountdown(rootView: View) {
+    private fun startCountdown(progressBar: ProgressBar) {
         countdownRunnable?.let { mainHandler.removeCallbacks(it) }
-        val progressBar = rootView.findViewWithTag<ProgressBar>("countdown_bar")
         val stepMs = 50L
         val runnable = object : Runnable {
             override fun run() {
                 remainingMs -= stepMs
                 val pct = ((remainingMs.toFloat() / totalMs.toFloat()) * 1000f).toInt().coerceIn(0, 1000)
-                progressBar?.progress = pct
+                progressBar.progress = pct
                 if (remainingMs <= 0L) {
                     dismissInternal()
                 } else {
@@ -169,9 +244,101 @@ class FloatingConfirmOverlay(
         totalMs = remainingMs
     }
 
-    private fun buildOverlayView(initialEntity: TransactionEntity): View {
-        var tx = initialEntity
+    private fun formatBadgeText(entity: TransactionEntity): String {
+        val sourceLabels = entity.sourceSet().joinToString(" · ") { it.label }.ifBlank { "自动识别" }
+        return "${entity.txPlatform().label} · $sourceLabels"
+    }
 
+    private fun TransactionEntity.toOverlaySnapshot(): OverlayDisplaySnapshot = OverlayDisplaySnapshot(
+        id = id,
+        amountCents = amountCents,
+        type = txType(),
+        platform = txPlatform(),
+        sources = sourceSet(),
+        merchant = merchant,
+        accountName = accountName,
+        category = category
+    )
+
+    private inner class OverlayViewHolder(
+        val rootView: View,
+        val badgeView: TextView,
+        val typePill: TextView,
+        val merchantView: TextView,
+        val accountView: TextView,
+        val amountView: TextView,
+        val chipContainer: LinearLayout,
+        val progressBar: ProgressBar,
+        var tx: TransactionEntity,
+        var userEdits: OverlayUserEdits = OverlayUserEdits()
+    ) {
+        fun refreshTypeAndAmountStyle() {
+            val currentType = tx.txType()
+            val (prefix, amountHex, pillTextHex, pillBgHex) = when (currentType) {
+                TransactionType.EXPENSE -> Quad("-", "#162422", "#C94646", "#FDEFEF")
+                TransactionType.INCOME -> Quad("+", "#059669", "#059669", "#E5F6EF")
+                TransactionType.REFUND -> Quad("+", "#2E78A6", "#2E78A6", "#EBF4FA")
+                TransactionType.TRANSFER -> Quad("", "#4A6FA5", "#4A6FA5", "#EDF2FA")
+            }
+            amountView.text = "$prefix${MoneyFormat.formatYuan(tx.amountCents)}"
+            amountView.setTextColor(Color.parseColor(amountHex))
+            typePill.text = "${currentType.label} ▾"
+            typePill.setTextColor(Color.parseColor(pillTextHex))
+            typePill.background = pillDrawable(pillBgHex, dp(12))
+        }
+
+        private val chipViews = mutableListOf<Pair<String, TextView>>()
+
+        fun updateCategorySelectionInPlace() {
+            val selectedCategory = tx.category
+            for ((cat, chip) in chipViews) {
+                val isSelected = cat == selectedCategory
+                chip.setTextColor(Color.parseColor(if (isSelected) "#FFFFFF" else "#485956"))
+                chip.setTypeface(null, if (isSelected) Typeface.BOLD else Typeface.NORMAL)
+                chip.background = pillDrawable(if (isSelected) "#0D9488" else "#EDF2F1", dp(16))
+            }
+        }
+
+        fun rebuildCategoryChips() {
+            chipContainer.removeAllViews()
+            chipViews.clear()
+            val selectedCategory = tx.category
+            val currentType = tx.txType()
+            val categories = when (currentType) {
+                TransactionType.INCOME -> AutoCategorizer.DEFAULT_INCOME_CATEGORIES
+                TransactionType.TRANSFER -> AutoCategorizer.DEFAULT_TRANSFER_CATEGORIES
+                TransactionType.REFUND -> listOf("退款返现", "餐饮美食", "购物消费", "交通出行")
+                TransactionType.EXPENSE -> AutoCategorizer.DEFAULT_EXPENSE_CATEGORIES
+            }
+            categories.forEach { cat ->
+                val isSelected = cat == selectedCategory
+                val chip = TextView(context).apply {
+                    text = cat
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    setTextColor(Color.parseColor(if (isSelected) "#FFFFFF" else "#485956"))
+                    setTypeface(null, if (isSelected) Typeface.BOLD else Typeface.NORMAL)
+                    background = pillDrawable(if (isSelected) "#0D9488" else "#EDF2F1", dp(16))
+                    setPadding(dp(12), dp(6), dp(12), dp(6))
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { marginEnd = dp(6) }
+                    setOnClickListener {
+                        resetCountdownOnInteraction()
+                        userEdits = userEdits.copy(editedCategory = true)
+                        tx = tx.copy(category = cat)
+                        currentTx = tx
+                        updateCategorySelectionInPlace()
+                        enqueueDbAction { repository.updateCategoryQuick(tx.id, cat) }
+                    }
+                }
+                chipViews.add(cat to chip)
+                chipContainer.addView(chip)
+            }
+        }
+    }
+
+    private fun buildOverlayView(initialEntity: TransactionEntity): OverlayViewHolder {
         val outer = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(6), dp(14), dp(6))
@@ -207,13 +374,14 @@ class FloatingConfirmOverlay(
             layoutParams = LinearLayout.LayoutParams(dp(7), dp(7)).apply { marginEnd = dp(7) }
         }
 
-        val sourceLabels = tx.sourceSet().joinToString(" · ") { it.label }.ifBlank { "自动识别" }
         val badgeView = TextView(context).apply {
-            text = "${tx.txPlatform().label} · $sourceLabels"
+            text = formatBadgeText(initialEntity)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             setTextColor(Color.parseColor("#0F766E"))
             background = pillDrawable("#E6F6F4", dp(10))
             setPadding(dp(8), dp(3), dp(8), dp(3))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
         }
 
         val spacer = View(context).apply {
@@ -245,18 +413,21 @@ class FloatingConfirmOverlay(
         }
 
         val merchantView = TextView(context).apply {
-            text = tx.merchant
+            text = initialEntity.merchant
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#162422"))
             maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
         }
 
         val accountView = TextView(context).apply {
-            text = "${tx.accountName}  ›  切换账户"
+            text = "${initialEntity.accountName}  ›  切换账户"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTextColor(Color.parseColor("#5D6E6B"))
             setPadding(0, dp(3), 0, 0)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
         }
 
         leftCol.addView(merchantView)
@@ -266,21 +437,6 @@ class FloatingConfirmOverlay(
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
             setTypeface(null, Typeface.BOLD)
         }
-
-        fun refreshTypeAndAmountStyle(currentType: TransactionType) {
-            val (prefix, amountHex, pillTextHex, pillBgHex) = when (currentType) {
-                TransactionType.EXPENSE -> Quad("-", "#162422", "#C94646", "#FDEFEF")
-                TransactionType.INCOME -> Quad("+", "#059669", "#059669", "#E5F6EF")
-                TransactionType.REFUND -> Quad("+", "#2E78A6", "#2E78A6", "#EBF4FA")
-                TransactionType.TRANSFER -> Quad("", "#4A6FA5", "#4A6FA5", "#EDF2FA")
-            }
-            amountView.text = "$prefix${MoneyFormat.formatYuan(tx.amountCents)}"
-            amountView.setTextColor(Color.parseColor(amountHex))
-            typePill.text = "${currentType.label} ▾"
-            typePill.setTextColor(Color.parseColor(pillTextHex))
-            typePill.background = pillDrawable(pillBgHex, dp(12))
-        }
-        refreshTypeAndAmountStyle(tx.txType())
 
         mainRow.addView(leftCol)
         mainRow.addView(amountView)
@@ -294,63 +450,8 @@ class FloatingConfirmOverlay(
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(2), 0, dp(10))
         }
-
-        fun rebuildCategoryChips(selectedCategory: String, currentType: TransactionType) {
-            chipContainer.removeAllViews()
-            val categories = when (currentType) {
-                TransactionType.INCOME -> AutoCategorizer.DEFAULT_INCOME_CATEGORIES
-                TransactionType.TRANSFER -> AutoCategorizer.DEFAULT_TRANSFER_CATEGORIES
-                TransactionType.REFUND -> listOf("退款返现", "餐饮美食", "购物消费", "交通出行")
-                TransactionType.EXPENSE -> AutoCategorizer.DEFAULT_EXPENSE_CATEGORIES
-            }
-            categories.forEach { cat ->
-                val isSelected = cat == selectedCategory
-                val chip = TextView(context).apply {
-                    text = cat
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                    setTextColor(Color.parseColor(if (isSelected) "#FFFFFF" else "#485956"))
-                    setTypeface(null, if (isSelected) Typeface.BOLD else Typeface.NORMAL)
-                    background = pillDrawable(if (isSelected) "#0D9488" else "#EDF2F1", dp(16))
-                    setPadding(dp(12), dp(6), dp(12), dp(6))
-                    layoutParams = LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.WRAP_CONTENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    ).apply { marginEnd = dp(6) }
-                    setOnClickListener {
-                        resetCountdownOnInteraction()
-                        tx = tx.copy(category = cat)
-                        rebuildCategoryChips(cat, tx.txType())
-                        scope.launch { repository.updateCategoryQuick(tx.id, cat) }
-                    }
-                }
-                chipContainer.addView(chip)
-            }
-        }
-        rebuildCategoryChips(tx.category, tx.txType())
         chipScroll.addView(chipContainer)
         card.addView(chipScroll)
-
-        // Interactive toggles
-        val cycleOrder = listOf(TransactionType.EXPENSE, TransactionType.INCOME, TransactionType.TRANSFER)
-        typePill.setOnClickListener {
-            resetCountdownOnInteraction()
-            val nextIdx = (cycleOrder.indexOf(tx.txType()) + 1) % cycleOrder.size
-            val nextType = cycleOrder[nextIdx]
-            tx = tx.copy(type = nextType.name)
-            refreshTypeAndAmountStyle(nextType)
-            rebuildCategoryChips(tx.category, nextType)
-            scope.launch { repository.updateTypeQuick(tx.id, nextType) }
-        }
-
-        val quickAccounts = listOf("微信零钱", "支付宝余额", "支付宝花呗", "余额宝", "银行储蓄卡", "信用卡")
-        accountView.setOnClickListener {
-            resetCountdownOnInteraction()
-            val nextIdx = (quickAccounts.indexOf(tx.accountName) + 1) % quickAccounts.size
-            val nextAccount = quickAccounts[nextIdx]
-            tx = tx.copy(accountName = nextAccount)
-            accountView.text = "$nextAccount  ›  切换账户"
-            scope.launch { repository.updateAccountQuick(tx.id, nextAccount) }
-        }
 
         // Row 4: Actions
         val actionRow = LinearLayout(context).apply {
@@ -365,11 +466,6 @@ class FloatingConfirmOverlay(
             setTextColor(Color.parseColor("#C94646"))
             background = pillDrawable("#FDEFEF", dp(12))
             setPadding(dp(12), dp(6), dp(12), dp(6))
-            setOnClickListener {
-                val idToDelete = tx.id
-                dismissInternal()
-                scope.launch { repository.deleteTransaction(idToDelete) }
-            }
         }
 
         val hintText = TextView(context).apply {
@@ -387,11 +483,6 @@ class FloatingConfirmOverlay(
             setTextColor(Color.parseColor("#FFFFFF"))
             background = pillDrawable("#0D9488", dp(12))
             setPadding(dp(16), dp(6), dp(16), dp(6))
-            setOnClickListener {
-                val idToConfirm = tx.id
-                dismissInternal()
-                scope.launch { repository.updateTransaction(tx.copy(id = idToConfirm, confirmedByUser = true)) }
-            }
         }
 
         actionRow.addView(undoBtn)
@@ -408,9 +499,68 @@ class FloatingConfirmOverlay(
             progressDrawable.setTint(Color.parseColor("#0D9488"))
         }
         card.addView(progressBar)
-
         outer.addView(card)
-        return outer
+
+        val holder = OverlayViewHolder(
+            rootView = outer,
+            badgeView = badgeView,
+            typePill = typePill,
+            merchantView = merchantView,
+            accountView = accountView,
+            amountView = amountView,
+            chipContainer = chipContainer,
+            progressBar = progressBar,
+            tx = initialEntity
+        )
+        holder.refreshTypeAndAmountStyle()
+        holder.rebuildCategoryChips()
+
+        // Interactive toggles bound to holder.tx
+        val cycleOrder = listOf(TransactionType.EXPENSE, TransactionType.INCOME, TransactionType.TRANSFER)
+        typePill.setOnClickListener {
+            resetCountdownOnInteraction()
+            holder.userEdits = holder.userEdits.copy(editedType = true)
+            val nextIdx = (cycleOrder.indexOf(holder.tx.txType()) + 1) % cycleOrder.size
+            val nextType = cycleOrder[nextIdx]
+            holder.tx = holder.tx.copy(type = nextType.name)
+            currentTx = holder.tx
+            holder.refreshTypeAndAmountStyle()
+            holder.rebuildCategoryChips()
+            enqueueDbAction { repository.updateTypeQuick(holder.tx.id, nextType) }
+        }
+
+        val quickAccounts = listOf("微信零钱", "支付宝余额", "支付宝花呗", "余额宝", "银行储蓄卡", "信用卡")
+        accountView.setOnClickListener {
+            resetCountdownOnInteraction()
+            holder.userEdits = holder.userEdits.copy(editedAccount = true)
+            val nextIdx = (quickAccounts.indexOf(holder.tx.accountName) + 1) % quickAccounts.size
+            val nextAccount = quickAccounts[nextIdx]
+            holder.tx = holder.tx.copy(accountName = nextAccount)
+            currentTx = holder.tx
+            accountView.text = "$nextAccount  ›  切换账户"
+            enqueueDbAction { repository.updateAccountQuick(holder.tx.id, nextAccount) }
+        }
+
+        undoBtn.setOnClickListener {
+            val idToDelete = holder.tx.id
+            dismissInternal()
+            enqueueDbAction {
+                val deleted = repository.deleteTransaction(idToDelete)
+                if (deleted != null) {
+                    AutoLedgerApp.instance.captureCoordinator.onLiveCaptureUndone(deleted)
+                }
+            }
+        }
+
+        okBtn.setOnClickListener {
+            val idToConfirm = holder.tx.id
+            dismissInternal()
+            // Only flip confirmedByUser=1 so background enrichments (originChannels, cardTail,
+            // tradeNo, balanceAfterCents) merged while the overlay was showing are NEVER overwritten!
+            enqueueDbAction { repository.markConfirmed(idToConfirm) }
+        }
+
+        return holder
     }
 
     private fun postFallbackNotification(entity: TransactionEntity) {

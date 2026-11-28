@@ -7,6 +7,7 @@ import com.moneyremember.engine.model.CategoryRule
 import com.moneyremember.engine.model.DeduplicationDecision
 import com.moneyremember.engine.model.ExistingRecordSnapshot
 import com.moneyremember.engine.model.MoneyFormat
+import com.moneyremember.engine.model.OriginChannels
 import com.moneyremember.engine.model.ParsedTransaction
 import com.moneyremember.engine.model.PaymentPlatform
 import com.moneyremember.engine.model.ReconciliationReport
@@ -173,7 +174,8 @@ object BillCsvImporter {
                 cardTail = AmountExtractor.extractCardTail(accountHint),
                 occurredAtMillis = timestamp,
                 confidence = 1.0f,
-                rawSummary = "$timeStr | $merchant | $amountStr".take(160)
+                rawSummary = "$timeStr | $merchant | $amountStr".take(160),
+                originChannel = OriginChannels.billImport(platform)
             )
             val category = AutoCategorizer.categorize(rawTx, customRules)
             parsed.add(rawTx.copy(category = category))
@@ -216,11 +218,27 @@ object BillCsvImporter {
                             tradeNo = tx.tradeNo,
                             cardTail = tx.cardTail,
                             occurredAtMillis = tx.occurredAtMillis,
-                            sources = setOf(CaptureSource.BILL_IMPORT)
+                            sources = setOf(CaptureSource.BILL_IMPORT),
+                            originChannels = setOf(tx.originChannel).filter { it.isNotBlank() }.toSet()
                         )
                     )
                 }
                 is DeduplicationDecision.MergeWithExisting -> {
+                    val existingIdx = workingSnapshots.indexOfFirst { it.id == decision.existingId }
+                    if (existingIdx >= 0) {
+                        val old = workingSnapshots[existingIdx]
+                        workingSnapshots[existingIdx] = old.copy(
+                            type = decision.mergedType ?: old.type,
+                            platform = decision.mergedPlatform ?: old.platform,
+                            merchant = decision.mergedMerchant,
+                            accountHint = decision.mergedAccountHint,
+                            tradeNo = decision.mergedTradeNo,
+                            cardTail = decision.mergedCardTail,
+                            balanceAfterCents = decision.mergedBalanceAfterCents,
+                            sources = old.sources + decision.addedSource,
+                            originChannels = old.originChannels + setOf(decision.addedOriginChannel).filter { it.isNotBlank() }
+                        )
+                    }
                     if (decision.existingId > 0) {
                         toMerge.add(decision)
                     } else {

@@ -1,6 +1,7 @@
 package com.moneyremember.engine.parser
 
 import com.moneyremember.engine.model.CaptureSource
+import com.moneyremember.engine.model.OriginChannels
 import com.moneyremember.engine.model.ParsedTransaction
 import com.moneyremember.engine.model.PaymentPlatform
 import com.moneyremember.engine.model.RawNotificationEvent
@@ -39,7 +40,7 @@ object AlipayNotificationParser {
     private val merchantPatterns = listOf(
         Regex("""(?:收款方|商户|商家|商品说明)[:：\s]*([^\s,，。；;！!]+)"""),
         Regex("""(?:成功)?向([^\s,，。；;]{1,24}?)(?:付款|支付|转账)"""),
-        Regex("""(?:在|于)([^\s,，。；;]{1,24}?)(?:消费|付款|支付|扣款)"""),
+        Regex("""(?:在|于)([^在于\s,，。；;]{1,24}?)(?:消费|付款|支付|扣款)"""),
         Regex("""([^\s:：,，]{1,20})(?:代扣|自动扣款|免密支付|出行扣款)""")
     )
 
@@ -47,10 +48,27 @@ object AlipayNotificationParser {
         if (event.packageName != PACKAGE_ALIPAY) return null
         val title = event.title.trim()
         val content = event.content.trim()
-        val combined = listOf(title, content, event.subText.trim())
+        val subText = event.subText.trim()
+
+        val splitLines = content.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        if (splitLines.size > 1) {
+            for (line in splitLines.asReversed()) {
+                parseSingleText(title, line, listOf(title, line).filter { it.isNotEmpty() }.joinToString(" "), event.timestampMillis)
+                    ?.let { return it }
+            }
+        }
+        val combined = listOf(title, content, subText)
             .filter { it.isNotEmpty() }
             .joinToString(" ")
+        return parseSingleText(title, content, combined, event.timestampMillis)
+    }
 
+    private fun parseSingleText(
+        title: String,
+        content: String,
+        combined: String,
+        timestampMillis: Long
+    ): ParsedTransaction? {
         if (combined.isBlank()) return null
         if (ignoreKeywords.any { combined.contains(it) }) return null
 
@@ -69,6 +87,12 @@ object AlipayNotificationParser {
         val cardTail = AmountExtractor.extractCardTail(combined)
         val tradeNo = AmountExtractor.extractTradeNo(combined)
 
+        val originChannel = when (title) {
+            "应用内通知" -> OriginChannels.a11yToast(PACKAGE_ALIPAY)
+            "无障碍播报" -> OriginChannels.a11yAnnounce(PACKAGE_ALIPAY)
+            else -> OriginChannels.walletNotif(PACKAGE_ALIPAY)
+        }
+
         return ParsedTransaction(
             amountCents = amountCents,
             type = type,
@@ -78,17 +102,24 @@ object AlipayNotificationParser {
             accountHint = accountHint,
             tradeNo = tradeNo,
             cardTail = cardTail,
-            occurredAtMillis = event.timestampMillis,
+            occurredAtMillis = timestampMillis,
             confidence = 0.93f,
-            rawSummary = "$title | $content".take(160)
+            rawSummary = "$title | $content".take(160),
+            originChannel = originChannel
         )
     }
 
     private fun extractMerchant(combined: String, type: TransactionType): String {
         for (pattern in merchantPatterns) {
-            val candidate = pattern.find(combined)?.groupValues?.getOrNull(1)?.trim()
-            if (!candidate.isNullOrBlank() && candidate !in listOf("支付宝", "花呗", "余额宝")) {
-                return candidate
+            for (match in pattern.findAll(combined)) {
+                val candidate = match.groupValues.getOrNull(1)?.trim()
+                if (!candidate.isNullOrBlank() &&
+                    candidate !in listOf("支付宝", "花呗", "余额宝") &&
+                    !AmountExtractor.isBankCardMerchantPlaceholder(candidate) &&
+                    !AmountExtractor.isDateLikeMerchantCandidate(candidate)
+                ) {
+                    return candidate
+                }
             }
         }
         return when (type) {
@@ -116,9 +147,7 @@ object AlipayNotificationParser {
     }
 
     private fun extractAccountHint(text: String): String {
-        Regex("""([^\s:：,，(（]{2,10}银行(?:储蓄卡|信用卡|借记卡)?\s*[（(]?\d{4}[)）]?)""").find(text)?.let {
-            return it.groupValues[1]
-        }
+        AmountExtractor.extractBankAccountHint(text)?.let { return it }
         return when {
             text.contains("花呗") -> "支付宝花呗"
             text.contains("余额宝") -> "余额宝"

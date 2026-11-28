@@ -7,6 +7,10 @@ import com.moneyremember.autoledger.data.repository.CapturePersistResult
 import com.moneyremember.autoledger.data.repository.LedgerRepository
 import com.moneyremember.autoledger.overlay.FloatingConfirmOverlay
 import com.moneyremember.engine.CaptureEngine
+import com.moneyremember.engine.dedup.IncomingNotificationPacket
+import com.moneyremember.engine.dedup.LiveCaptureSuppressionTracker
+import com.moneyremember.engine.dedup.NotificationEventDeduplicator
+import com.moneyremember.engine.dedup.ScreenCaptureSessionGuard
 import com.moneyremember.engine.importer.BillZipExtractor
 import com.moneyremember.engine.model.CaptureSource
 import com.moneyremember.engine.model.CategoryRule
@@ -68,6 +72,9 @@ class CaptureCoordinator(
     private val paymentDraftTracker = WeChatPaymentDraftTracker()
     private val weChatOcrGuard = WeChatOcrGuard()
     private val deletedReentryTracker = DeletedTransactionReentryTracker()
+    private val liveUndoSuppression = LiveCaptureSuppressionTracker()
+    private val screenSessionGuard = ScreenCaptureSessionGuard()
+    private val notificationDeduplicator = NotificationEventDeduplicator()
     private val reentryPrefs by lazy {
         context.applicationContext.getSharedPreferences("autoledger_deleted_reentry", Context.MODE_PRIVATE)
     }
@@ -120,7 +127,35 @@ class CaptureCoordinator(
             reentryPrefs.edit().putString("entries", deletedReentryTracker.serialize(now)).apply()
         }
         weChatOcrGuard.resetWindow()
+        screenSessionGuard.reset()
         AutoLedgerAccessibilityService.clearDedupCache()
+    }
+
+    /**
+     * Called when the user explicitly taps 「撤销误记」 on the live FloatingConfirmOverlay.
+     * Suppresses trailing multi-platform notifications (Bank Push / SMS / UnionPay / WeChat Push)
+     * for the exact transaction just undone so it never re-inserts and re-pops 2 seconds later.
+     */
+    fun onLiveCaptureUndone(deleted: TransactionEntity) {
+        val now = System.currentTimeMillis()
+        liveUndoSuppression.recordUndone(
+            amountCents = deleted.amountCents,
+            type = deleted.txType(),
+            platform = deleted.txPlatform(),
+            cardTail = deleted.cardTail,
+            balanceAfterCents = deleted.balanceAfterCents,
+            tradeNo = deleted.tradeNo,
+            originChannels = deleted.originChannelSet(),
+            occurredAtMillis = deleted.occurredAtMillis,
+            undoneAtMillis = now
+        )
+        weChatChatTracker.forgetDeletedTransaction(
+            peer = deleted.merchant,
+            amountCents = deleted.amountCents,
+            type = deleted.txType()
+        )
+        weChatOcrGuard.resetWindow()
+        CaptureGuardService.refreshNotification(context)
     }
 
     fun isKindaFallbackOcrEnabledFast(): Boolean =
@@ -128,6 +163,15 @@ class CaptureCoordinator(
 
     fun isWalletDetailSyncEnabledFast(): Boolean =
         cachedAutoCaptureEnabled && cachedWalletDetailSyncEnabled
+
+    fun onNotificationPacketReceived(packet: IncomingNotificationPacket) {
+        val filteredEvent = notificationDeduplicator.filterAndExtract(packet) ?: return
+        onNotificationReceived(filteredEvent)
+    }
+
+    fun onNotificationRemoved(notificationKey: String?, isUserDismissal: Boolean = true) {
+        notificationDeduplicator.onNotificationRemoved(notificationKey, isUserDismissal = isUserDismissal)
+    }
 
     fun onNotificationReceived(event: RawNotificationEvent) {
         scope.launch {
@@ -179,14 +223,17 @@ class CaptureCoordinator(
                         reason = "已唤醒好友转账实时追踪(${peer.ifBlank { "好友" }} · ${expectedType.label})，打开聊天页即刻捕获"
                     )
                 }
-
-                // 3. Arm 「微信支付 / 微信收款助手」 voucher card tracker for QR pay/receive notifications
-                weChatPayServiceTracker.armFromServiceNotification(event.title, event.content, event.timestampMillis)
             }
 
             val customRules = repository.getCustomEngineRules()
             val parsed = engine.parseNotification(event, customRules)
             if (parsed == null) {
+                // Only arm 「微信支付 / 微信收款助手」 undated service-card fallback when the notification
+                // itself lacked amount/details (e.g. "微信支付: [微信支付凭证]"); if the notification already
+                // parsed & recorded directly, don't arm undated card emission 8 minutes later!
+                if (event.packageName == WeChatNotificationParser.PACKAGE_WECHAT) {
+                    weChatPayServiceTracker.armFromServiceNotification(event.title, event.content, event.timestampMillis)
+                }
                 val shouldAudit = settings.debugVerboseCaptureLog ||
                     (event.packageName == WeChatNotificationParser.PACKAGE_WECHAT &&
                         WeChatNotificationParser.isPotentiallyPayRelated(event) &&
@@ -223,10 +270,19 @@ class CaptureCoordinator(
     fun onWeChatReturnedToHomeTabs() {
         weChatChatTracker.onReturnedToHomeTabs()
         weChatOcrGuard.resetWindow()
+        screenSessionGuard.reset()
     }
 
     fun onWeChatWindowChanged() {
         weChatOcrGuard.resetWindow()
+    }
+
+    fun onWindowActivityChanged(packageName: String, activityClass: String) {
+        screenSessionGuard.onWindowChanged(packageName, activityClass)
+    }
+
+    fun onPrePaymentSheetObserved() {
+        screenSessionGuard.onPrePaymentSheetObserved()
     }
 
     fun onWeChatRedPacketSubmitClicked() {
@@ -410,10 +466,14 @@ class CaptureCoordinator(
             if (shouldSuppressAlreadyRecordedRemittanceDetail(event.className, parsed, event.screenTexts, event.timestampMillis)) {
                 return@launch
             }
+            if (screenSessionGuard.shouldSuppressDuplicateInSameWindow(event.packageName, event.className, parsed, event.timestampMillis)) {
+                return@launch
+            }
             WeChatPaymentEnricher.recordOutgoingTransferIfNeeded(parsed, event.screenTexts, weChatChatTracker)
             if (parsed.platform == PaymentPlatform.WECHAT && parsed.type == TransactionType.REFUND) {
                 weChatChatTracker.markExternalRefundRecorded(parsed.merchant, parsed.amountCents, event.timestampMillis)
             }
+            screenSessionGuard.recordCaptured(event.packageName, event.className, parsed, event.timestampMillis)
             handleParsedTransaction(
                 parsed = parsed,
                 packageOrSender = event.packageName,
@@ -447,6 +507,9 @@ class CaptureCoordinator(
             val ocrLines = OcrReadingOrderSorter.filterTopPaymentZone(positionedLines, activityClass)
 
             // 1. Observe pre-payment password/confirm sheets (uses full lines so bottom sheet is always detected!)
+            if (AccessibilityScreenParser.isPrePaymentBlockerScreen(fullOcrLines)) {
+                screenSessionGuard.onPrePaymentSheetObserved()
+            }
             paymentDraftTracker.observeScreen(
                 activityClass = activityClass,
                 rawTexts = fullOcrLines,
@@ -541,10 +604,20 @@ class CaptureCoordinator(
             if (shouldSuppressAlreadyRecordedRemittanceDetail(activityClass, parsed, ocrLines, timestampMillis)) {
                 return@launch
             }
+            if (screenSessionGuard.shouldSuppressDuplicateInSameWindow(
+                    AccessibilityScreenParser.PACKAGE_WECHAT,
+                    activityClass,
+                    parsed,
+                    timestampMillis
+                )
+            ) {
+                return@launch
+            }
             WeChatPaymentEnricher.recordOutgoingTransferIfNeeded(parsed, ocrLines, weChatChatTracker)
             if (parsed.platform == PaymentPlatform.WECHAT && parsed.type == TransactionType.REFUND) {
                 weChatChatTracker.markExternalRefundRecorded(parsed.merchant, parsed.amountCents, timestampMillis)
             }
+            screenSessionGuard.recordCaptured(AccessibilityScreenParser.PACKAGE_WECHAT, activityClass, parsed, timestampMillis)
             val clsShort = activityClass.substringAfterLast('.').ifBlank { activityClass }
             handleParsedTransaction(
                 parsed = parsed,
@@ -933,12 +1006,22 @@ class CaptureCoordinator(
         overlayEnabled: Boolean,
         overlayTimeoutSeconds: Int
     ) {
+        val now = System.currentTimeMillis()
+        if (liveUndoSuppression.shouldSuppress(parsed, now)) {
+            repository.logUndoSuppressed(
+                source = parsed.captureSource,
+                packageOrSender = packageOrSender,
+                rawText = rawText,
+                reason = "用户刚撤销该笔误记，已抑制关联平台后续通知"
+            )
+            return
+        }
         when (val result = repository.persistCapturedTransaction(parsed, packageOrSender, rawText)) {
             is CapturePersistResult.Inserted -> {
-                val now = System.currentTimeMillis()
-                if (deletedReentryTracker.consumeMatch(parsed, now)) {
+                val insertedNow = System.currentTimeMillis()
+                if (deletedReentryTracker.consumeMatch(parsed, insertedNow)) {
                     runCatching {
-                        reentryPrefs.edit().putString("entries", deletedReentryTracker.serialize(now)).apply()
+                        reentryPrefs.edit().putString("entries", deletedReentryTracker.serialize(insertedNow)).apply()
                     }
                 }
                 if (overlayEnabled) {

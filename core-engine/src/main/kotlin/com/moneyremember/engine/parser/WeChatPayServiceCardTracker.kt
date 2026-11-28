@@ -1,6 +1,7 @@
 package com.moneyremember.engine.parser
 
 import com.moneyremember.engine.model.CaptureSource
+import com.moneyremember.engine.model.OriginChannels
 import com.moneyremember.engine.model.ParsedTransaction
 import com.moneyremember.engine.model.PaymentPlatform
 import com.moneyremember.engine.model.TransactionType
@@ -250,7 +251,8 @@ class WeChatPayServiceCardTracker(
                 cardTail = cardTail,
                 occurredAtMillis = occurredAt,
                 confidence = 0.97f,
-                rawSummary = "$title | $merchant | ¥${"%.2f".format(amountCents / 100.0)} ($accountHint)"
+                rawSummary = "$title | $merchant | ¥${"%.2f".format(amountCents / 100.0)} ($accountHint)",
+                originChannel = OriginChannels.WECHAT_SERVICE_CARD
             )
         }
 

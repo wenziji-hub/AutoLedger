@@ -14,8 +14,8 @@ val keystoreProps = Properties().apply {
     }
 }
 
-val appVersionCode = (providers.gradleProperty("versionCode").orNull?.toIntOrNull()) ?: 33
-val appVersionName = providers.gradleProperty("versionName").orNull ?: "1.6.1"
+val appVersionCode = (providers.gradleProperty("versionCode").orNull?.toIntOrNull()) ?: 34
+val appVersionName = providers.gradleProperty("versionName").orNull ?: "1.7.0"
 
 android {
     namespace = "com.moneyremember.autoledger"
