@@ -2090,4 +2090,70 @@ class WeChatZeroWalletFullFlowTest {
         val distinctDecision = TransactionDeduplicator.evaluate(distinctCandidate, listOf(existingSnapshot))
         assertTrue(distinctDecision is DeduplicationDecision.InsertNew)
     }
+
+    @Test
+    fun `real-world UIPageFragmentActivity swipe-back composite OCR frame with chat bleed and contradictory income+refund is rejected`() {
+        val capturedMillis = LocalDateTime.of(2026, 11, 28, 17, 17, 13)
+            .atZone(zone)
+            .toInstant()
+            .toEpochMilli()
+
+        // Verbatim real-device PP-OCRv4 log at 17:17:13: UIPageFragmentActivity mid-swipe-back
+        // leaking underlying chat ("下午2:29", "通话时", "长00:24", "已退还") into ¥12.00 income detail!
+        val swipeBackCompositeOnUiPage = RawAccessibilityEvent(
+            packageName = AccessibilityScreenParser.PACKAGE_WECHAT,
+            className = "com.tencent.kinda.framework.widget.base.UIPageFragmentActivity",
+            screenTexts = listOf(
+                "609",
+                "机械张奕塘",
+                "下午2:29",
+                "通话时",
+                "长00:24",
+                "你已收款，资金已存入零钱",
+                "¥12.00",
+                "转账",
+                "零钱余额",
+                "￥0.01",
+                "转账时间",
+                "已退还2026年11月28日16:00:13"
+            ),
+            timestampMillis = capturedMillis
+        )
+        assertNull(
+            engine.parseAccessibility(swipeBackCompositeOnUiPage, captureSource = CaptureSource.OCR, allowHistoricalReentry = false),
+            "UIPageFragmentActivity swipe-back frame leaking chat time divider/call duration must be rejected!"
+        )
+        assertNull(
+            engine.parseAccessibility(swipeBackCompositeOnUiPage, captureSource = CaptureSource.OCR, allowHistoricalReentry = true),
+            "UIPageFragmentActivity swipe-back frame must stay rejected even with allowHistoricalReentry = true!"
+        )
+
+        // Even WITHOUT "下午2:29" or "通话时", contradictory "你已收款，资金已存入零钱" + "已退还" in one OCR frame must be rejected!
+        val contradictoryIncomeRefund = swipeBackCompositeOnUiPage.copy(
+            screenTexts = listOf(
+                "你已收款，资金已存入零钱",
+                "¥12.00",
+                "零钱余额",
+                "转账时间",
+                "已退还2026年11月28日16:00:13"
+            )
+        )
+        assertNull(
+            engine.parseAccessibility(contradictoryIncomeRefund, captureSource = CaptureSource.OCR, allowHistoricalReentry = true),
+            "Contradictory INCOME ('你已收款，资金已存入零钱') + REFUND ('已退还') OCR composite frame must be rejected!"
+        )
+
+        // Meanwhile, a clean normal UIPageFragmentActivity payment success screen STILL parses accurately!
+        val cleanKindaPaySuccess = RawAccessibilityEvent(
+            packageName = AccessibilityScreenParser.PACKAGE_WECHAT,
+            className = "com.tencent.kinda.framework.widget.base.UIPageFragmentActivity",
+            screenTexts = listOf("支付成功", "瑞幸咖啡", "¥18.50", "完成"),
+            timestampMillis = capturedMillis
+        )
+        val parsedClean = engine.parseAccessibility(cleanKindaPaySuccess, captureSource = CaptureSource.OCR)
+        assertNotNull(parsedClean)
+        assertEquals(TransactionType.EXPENSE, parsedClean!!.type)
+        assertEquals(1850L, parsedClean.amountCents)
+        assertEquals("瑞幸咖啡", parsedClean.merchant)
+    }
 }

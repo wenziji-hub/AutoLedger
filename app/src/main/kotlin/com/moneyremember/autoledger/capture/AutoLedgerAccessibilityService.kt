@@ -227,7 +227,11 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
                         clickedLabel.contains("返回") ||
                         clickedLabel == "详情" ||
                         clickedLabel == "查看详情" ||
-                        clickedLabel == "账单详情"
+                        clickedLabel == "账单详情" ||
+                        clickedLabel == "零钱余额" ||
+                        clickedLabel == "查看零钱" ||
+                        clickedLabel == "零钱明细" ||
+                        clickedLabel.contains("转入零钱通")
                     if (isNavOrExitClick) {
                         // Never reset capture cooldown or fire OCR while exiting RemittanceDetailUI (prevents mid-swipe-back duplicates!)
                         cancelPendingOcr()

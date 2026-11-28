@@ -369,6 +369,27 @@ object AccessibilityScreenParser {
         captureSource: CaptureSource = CaptureSource.ACCESSIBILITY,
         allowHistoricalReentry: Boolean = false
     ): ParsedTransaction? {
+        // Guard against mid-swipe-back animation composite OCR frames on ANY WeChat Kinda/Remittance Activity
+        // (including UIPageFragmentActivity, RemittanceDetailUI, WalletOrderInfoNewUI, etc.):
+        // During gesture back-swipe, WeChat briefly composites left-half underlying chat room (chat time
+        // dividers like "下午2:29", call duration bubbles like "通话时长" / "长00:24", or chat input controls)
+        // alongside right-half sliding-out payment/transfer details!
+        if (captureSource == CaptureSource.OCR) {
+            val hasChatRoomTimeDivider = tokens.any { WeChatChatTransferTracker.isWeChatTimeDivider(it) }
+            val hasChatRoomCallOrInputLeak = tokens.any {
+                it.contains("通话时长") ||
+                    it == "通话时" ||
+                    it.contains("语音通话") ||
+                    it.contains("视频通话") ||
+                    it.contains("按住说话") ||
+                    it.contains("发消息") ||
+                    Regex("""^长\d{2}:\d{2}$""").matches(it)
+            }
+            if (hasChatRoomTimeDivider || hasChatRoomCallOrInputLeak) {
+                return null
+            }
+        }
+
         // Never record when YOU returned someone else's incoming transfer (money never entered your wallet!)
         // IMPORTANT: "已退还给你" means PEER returned YOUR transfer -> MUST NOT be blocked!
         if (tokens.any {
@@ -500,6 +521,15 @@ object AccessibilityScreenParser {
                         }
                     ))
         }
+        // A single WeChat OCR screen can NEVER legitimately contain both "你已收款/资金已存入零钱" (INCOME)
+        // and a refund marker like "已退还" (REFUND) — that only occurs when a chat room bubble bleeds into
+        // a sliding-out transfer detail frame!
+        if (captureSource == CaptureSource.OCR && hasRefundMarker &&
+            tokens.any { it.contains("你已收款") || it.contains("你已收钱") || it.contains("资金已存入零钱") }
+        ) {
+            return null
+        }
+
         val isQrCollectScreen = clsSimple == "collectmainui" ||
             tokens.any { t -> t.contains("二维码收款") || t.contains("收款助手") || t.contains("个人收钱") || t.contains("扫一扫向我付钱") }
         val hasIncomingWalletAction = tokens.any { t ->
@@ -556,42 +586,37 @@ object AccessibilityScreenParser {
         }
 
         val isRemittanceDetail = clsSimple.contains("remittance") && clsSimple.contains("detail")
-
-        // Guard against mid-swipe-back animation composite OCR frames on RemittanceDetailUI:
-        // when the user swipes back from RemittanceDetailUI to the chat room, WeChat briefly renders
-        // left-half chat bubbles (containing chat time dividers like "下午2:29") alongside right-half
-        // clipped RemittanceDetailUI (with full YYYY年MM月DD日 timestamps clipped off).
-        if (isRemittanceDetail && captureSource == CaptureSource.OCR) {
-            if (tokens.any { WeChatChatTransferTracker.isWeChatTimeDivider(it) }) {
-                return null
-            }
+        val hasTransferDetailTimeLabel = tokens.any {
+            it.startsWith("转账时间") || it.startsWith("收款时间") || it.startsWith("收钱时间") ||
+                it.startsWith("退还时间") || it.startsWith("退款时间")
         }
+        val isTransferDetailLayout = isRemittanceDetail || hasTransferDetailTimeLabel
 
         // Extract embedded transaction timestamp:
-        // - For REFUND/INCOME on RemittanceDetailUI, prefer explicit refund/receipt label OR the
-        //   bottom-most/latest full timestamp (so even if OCR garbles "退还时间", we still pick the
-        //   actual refund time rather than the earlier "转账时间" above it!).
+        // - For REFUND/INCOME on transfer detail layouts (RemittanceDetailUI or UIPageFragmentActivity),
+        //   prefer explicit refund/receipt label OR the bottom-most/latest full timestamp (so even if OCR
+        //   garbles "退还时间", we still pick the actual refund time rather than the earlier "转账时间" above it!).
         val embeddedTimeStr = when (type) {
             TransactionType.INCOME -> findValueAfterKeys(tokens, listOf("收款时间", "收钱时间"))
             TransactionType.REFUND -> findValueAfterKeys(tokens, listOf("退还时间", "退款时间"))
             else -> findValueAfterKeys(tokens, listOf("支付时间", "转账时间", "收款时间", "收钱时间", "创建时间"))
         }
         val embeddedMillis = embeddedTimeStr?.let { parseEmbeddedDateTimeMillis(it) }
-            ?: if (isRemittanceDetail && (type == TransactionType.REFUND || type == TransactionType.INCOME)) {
+            ?: if (isTransferDetailLayout && (type == TransactionType.REFUND || type == TransactionType.INCOME)) {
                 tokens.asReversed().firstNotNullOfOrNull { parseEmbeddedDateTimeMillis(it) }
             } else {
                 null
             }
             ?: findValueAfterKeys(tokens, listOf("转账时间", "支付时间", "创建时间"))?.let { parseEmbeddedDateTimeMillis(it) }
-            ?: if (isRemittanceDetail) {
+            ?: if (isTransferDetailLayout) {
                 tokens.asReversed().firstNotNullOfOrNull { parseEmbeddedDateTimeMillis(it) }
             } else {
                 null
             }
 
-        // Every settled WeChat RemittanceDetailUI displays a full YYYY年MM月DD日 timestamp; an OCR frame
-        // of RemittanceDetailUI with ZERO parseable full timestamps is a clipped/mid-transition frame!
-        if (isRemittanceDetail && captureSource == CaptureSource.OCR && embeddedMillis == null) {
+        // Every settled WeChat transfer detail screen displays a full YYYY年MM月DD日 timestamp; an OCR frame
+        // of a transfer detail layout with ZERO parseable full timestamps is a clipped/mid-transition frame!
+        if (isTransferDetailLayout && captureSource == CaptureSource.OCR && embeddedMillis == null) {
             return null
         }
 
