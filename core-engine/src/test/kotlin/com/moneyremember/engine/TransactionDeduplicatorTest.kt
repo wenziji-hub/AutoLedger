@@ -360,4 +360,52 @@ class TransactionDeduplicatorTest {
         val insertDistinct = engine.evaluateDeduplication(secondSwipe, listOf(ccbExisting))
         assertTrue(insertDistinct is DeduplicationDecision.InsertNew, "Different post-tx bank balances must NOT collapse two real swipes!")
     }
+
+    @Test
+    fun `two distinct WeChat refunds from same peer and amount at different times are BOTH recorded, while re-tapping same refund deduplicates`() {
+        // Refund #1 at 12:15:10 (recorded via chat ACCESSIBILITY or OCR)
+        val refund1Existing = ExistingRecordSnapshot(
+            id = 801L,
+            amountCents = 1L,
+            type = TransactionType.REFUND,
+            platform = PaymentPlatform.WECHAT,
+            merchant = "孙奇远",
+            accountHint = "微信零钱",
+            occurredAtMillis = baseTime,
+            sources = setOf(CaptureSource.ACCESSIBILITY)
+        )
+
+        // Refund #2 at 12:15:40 (30 seconds later, tapped via RemittanceDetailUI OCR!) -> MUST InsertNew, NOT merge!
+        val refund2Candidate = ParsedTransaction(
+            amountCents = 1L,
+            type = TransactionType.REFUND,
+            platform = PaymentPlatform.WECHAT,
+            captureSource = CaptureSource.OCR,
+            merchant = "孙奇远",
+            accountHint = "微信零钱",
+            occurredAtMillis = baseTime + 30_000L
+        )
+        val decision2 = engine.evaluateDeduplication(refund2Candidate, listOf(refund1Existing))
+        assertTrue(
+            decision2 is DeduplicationDecision.InsertNew,
+            "Second WeChat refund 30s later (ACCESSIBILITY vs OCR) must NOT be collapsed into first refund!"
+        )
+
+        // Refund #3 at 12:15:18 (only 8 seconds after Refund #1, same OCR source!) -> MUST InsertNew!
+        val refund1Ocr = refund1Existing.copy(sources = setOf(CaptureSource.OCR))
+        val refund3Candidate = refund2Candidate.copy(occurredAtMillis = baseTime + 8_000L)
+        val decision3 = engine.evaluateDeduplication(refund3Candidate, listOf(refund1Ocr))
+        assertTrue(
+            decision3 is DeduplicationDecision.InsertNew,
+            "Second WeChat refund 8s later with distinct timestamp must NOT be collapsed into first refund!"
+        )
+
+        // Re-tapping Refund #1 (exact same embedded 退还时间 -> delta == 0s!) -> MUST IgnoreDuplicate!
+        val revisitRefund1 = refund2Candidate.copy(occurredAtMillis = baseTime)
+        val decisionRevisit = engine.evaluateDeduplication(revisitRefund1, listOf(refund1Ocr))
+        assertTrue(
+            decisionRevisit is DeduplicationDecision.IgnoreDuplicate,
+            "Re-tapping the same Refund #1 (delta=0s) must still deduplicate!"
+        )
+    }
 }

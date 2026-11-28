@@ -237,7 +237,7 @@ class WeChatChatTransferTracker(
             val alreadyTracked = recentRecordedOutgoingTransfers.any {
                 it.amountCents == amountCents &&
                     (it.peerName.isBlank() || normalizedPeer.isBlank() || peersCompatible(it.peerName, normalizedPeer)) &&
-                    abs(timestampMillis - it.recordedAtMillis) <= 30_000L
+                    abs(timestampMillis - it.recordedAtMillis) <= 6_000L
             }
             if (!alreadyTracked) {
                 recentRecordedOutgoingTransfers.add(
@@ -351,7 +351,7 @@ class WeChatChatTransferTracker(
                     val alreadyRecordedJustNow = recentRecordedOutgoingTransfers.any {
                         it.amountCents == lastBubble.amountCents &&
                             (it.peerName.isBlank() || resolvedPeer.isBlank() || peersCompatible(it.peerName, resolvedPeer)) &&
-                            abs(now - it.recordedAtMillis) <= 300_000L
+                            abs(now - it.recordedAtMillis) <= 12_000L
                     }
                     if (!alreadyRecordedJustNow) {
                         val accountHint = matchingDraft?.accountHint
@@ -996,7 +996,7 @@ class WeChatChatTransferTracker(
         private const val LIVE_DIVIDER_MAX_AGE_MS = 30 * 60 * 1000L
         private const val NOTIF_DIVIDER_MAX_AGE_MS = 45 * 60 * 1000L
         private const val DUPLICATE_EMIT_COOLDOWN_MS = 8_000L
-        private const val EXTERNAL_DETAIL_DEDUP_MS = 300_000L
+        private const val EXTERNAL_DETAIL_DEDUP_MS = 12_000L
 
         private val GENERIC_PEER_NAMES = setOf(
             "微信转账", "微信支付", "微信收款", "微信转账收款", "微信转账退还", "微信好友转账", "对方", "朋友"

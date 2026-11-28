@@ -109,21 +109,33 @@ object TransactionDeduplicator {
             return true
         }
 
-        // Same Accessibility/OCR screen re-firing while user stays on the "支付成功"/"已收款" screen
+        // Same-platform screen sources (Accessibility <-> Accessibility, OCR <-> OCR, Accessibility <-> OCR):
+        // Both observe the exact same screen within a couple seconds (or share exact embedded timestamp -> delta == 0s).
+        // NEVER fall through to the 90s cross-source Bank-SMS window, otherwise two distinct same-amount
+        // WeChat refunds/transfers 15-80s apart would be wrongly collapsed into one!
         val isScreenSource = candidate.captureSource == CaptureSource.ACCESSIBILITY ||
             candidate.captureSource == CaptureSource.OCR
         val existingHasScreenSource = CaptureSource.ACCESSIBILITY in existing.sources ||
             CaptureSource.OCR in existing.sources
-        if (isScreenSource && existingHasScreenSource) {
-            if (timeDelta <= 25_000L && isSameOrGenericMerchant(existing.merchant, candidate.merchant)) {
-                return true
-            }
+        if (isScreenSource && existingHasScreenSource && existing.platform == candidate.platform) {
+            return timeDelta <= 6_000L && isSameOrGenericMerchant(existing.merchant, candidate.merchant)
         }
 
-        // Different sources firing for the same payment (e.g. WeChat Accessibility + WeChat Notification + Bank SMS)
+        // Different sources firing for the same payment (e.g. WeChat Accessibility + Bank SMS)
         val isCrossSource = candidate.captureSource !in existing.sources
         if (isCrossSource) {
-            return arePlatformsCompatible(existing, candidate)
+            if (!arePlatformsCompatible(existing, candidate)) return false
+            val involvesBankOrBill = existing.platform == PaymentPlatform.BANK_CARD ||
+                candidate.platform == PaymentPlatform.BANK_CARD ||
+                CaptureSource.BANK_SMS in existing.sources ||
+                candidate.captureSource == CaptureSource.BANK_SMS ||
+                CaptureSource.BILL_IMPORT in existing.sources ||
+                candidate.captureSource == CaptureSource.BILL_IMPORT
+            if (involvesBankOrBill) {
+                return true
+            }
+            // Same-platform Notification <-> Screen (e.g. WeChat push + WeChat screen): arrive within <= 12s
+            return timeDelta <= 12_000L && isSameOrGenericMerchant(existing.merchant, candidate.merchant)
         }
 
         // Cross-platform Bank App Push / SMS-App Notification + WeChat / Alipay / UnionPay Notification:
@@ -142,8 +154,8 @@ object TransactionDeduplicator {
             return true
         }
 
-        // Same source within tight 15s window & identical merchant & platform => likely duplicate notification resend
-        if (timeDelta <= 15_000L &&
+        // Same source within tight 6s window & identical merchant & platform => likely duplicate resend
+        if (timeDelta <= 6_000L &&
             existing.platform == candidate.platform &&
             isSameOrGenericMerchant(existing.merchant, candidate.merchant)
         ) {

@@ -516,6 +516,13 @@ object AccessibilityScreenParser {
             else -> findValueAfterKeys(tokens, listOf("支付时间", "转账时间", "收款时间", "收钱时间", "创建时间"))
         }
         val embeddedMillis = embeddedTimeStr?.let { parseEmbeddedDateTimeMillis(it) }
+            ?: if (clsSimple.contains("remittance") && clsSimple.contains("detail")) {
+                // Fallback when OCR omits/merges "退还时间"/"收款时间" label: bottom-most timestamp on RemittanceDetailUI
+                // is the completion/refund time, cleanly separating two distinct refunds tapped back-to-back!
+                tokens.asReversed().firstNotNullOfOrNull { parseEmbeddedDateTimeMillis(it) }
+            } else {
+                null
+            }
         if (embeddedMillis != null) {
             val pastAgeMs = timestampMillis - embeddedMillis
             if (pastAgeMs > 30 * 60 * 1000L) {
@@ -833,6 +840,12 @@ object AccessibilityScreenParser {
                         return inlineVal
                     }
                 } else if (token.startsWith("$key ")) {
+                    val inlineVal = token.removePrefix(key).trim()
+                    if (inlineVal.isNotBlank() && (!skipUiNoise || inlineVal !in uiNoiseTokens)) {
+                        return inlineVal
+                    }
+                } else if (token.startsWith(key) && token.length > key.length && token[key.length].isDigit()) {
+                    // Handles OCR merged tokens like "退还时间2026年11月28日12:15:40"
                     val inlineVal = token.removePrefix(key).trim()
                     if (inlineVal.isNotBlank() && (!skipUiNoise || inlineVal !in uiNoiseTokens)) {
                         return inlineVal
