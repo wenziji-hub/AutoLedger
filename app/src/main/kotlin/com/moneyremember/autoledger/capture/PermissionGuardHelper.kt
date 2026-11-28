@@ -8,9 +8,11 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import com.moneyremember.engine.guard.AccessibilityKeeperPlan
 
 data class CaptureHealthStatus(
     val accessibilityEnabled: Boolean,
@@ -203,6 +205,14 @@ object PermissionGuardHelper {
         runCatching { context.startActivity(fallback) }
     }
 
+    fun openLocationSourceSettings(context: Context) {
+        val intent = Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching { context.startActivity(intent) }.onFailure {
+            openAppDetailsSettings(context)
+        }
+    }
+
     /**
      * Opens Xiaomi / HyperOS SecurityCenter ("手机管家") so the user can configure
      * 「设置 → 加速优化 → 锁定任务」 and 「锁屏后清理内存 → 从不」.
@@ -225,56 +235,89 @@ object PermissionGuardHelper {
         openAppDetailsSettings(context)
     }
 
+    @Volatile
+    private var keeperPlan: AccessibilityKeeperPlan? = null
+
     /**
-     * If the user explicitly granted `android.permission.WRITE_SECURE_SETTINGS` via ADB
-     * (`adb shell pm grant com.moneyremember.autoledger android.permission.WRITE_SECURE_SETTINGS`),
-     * automatically restores our AccessibilityService if the ROM turned it off on cleanup.
-     * Safely no-ops when the permission is not granted.
+     * Ported from dsh-Go's `A11yKeeper`:
+     * If `android.permission.WRITE_SECURE_SETTINGS` has been granted (one-time via PC ADB or Shizuku,
+     * persists permanently across reboots without Wi-Fi), automatically restores our AccessibilityService
+     * with exponential backoff and a 1,000ms remove -> re-add gap when recovering from zombie state
+     * so `AccessibilityManagerService` observes both transitions and cleanly rebinds.
+     *
+     * Must be called from a background IO thread (may sleep 1s during REBIND). Safely no-ops if ungranted.
      */
+    @Synchronized
     fun tryAutoRestoreAccessibilityIfPermitted(context: Context): Boolean {
-        if (ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.WRITE_SECURE_SETTINGS
-            ) != PackageManager.PERMISSION_GRANTED
-        ) {
-            return false
+        val appCtx = context.applicationContext
+        val granted = ContextCompat.checkSelfPermission(
+            appCtx,
+            Manifest.permission.WRITE_SECURE_SETTINGS
+        ) == PackageManager.PERMISSION_GRANTED
+        val plan = keeperPlan ?: AccessibilityKeeperPlan(
+            appCtx.packageName,
+            AutoLedgerAccessibilityService::class.java.name
+        ).also { keeperPlan = it }
+
+        val connected = AutoLedgerAccessibilityService.isConnected.value
+        val currentList = if (granted && !connected) {
+            runCatching {
+                Settings.Secure.getString(
+                    appCtx.contentResolver,
+                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+                )
+            }.getOrNull()
+        } else {
+            null
         }
+
+        val step = plan.next(
+            enabled = true,
+            granted = granted,
+            currentList = currentList,
+            connected = connected,
+            nowMillis = SystemClock.elapsedRealtime()
+        )
+        if (step == AccessibilityKeeperPlan.Step.NONE) return false
+
         return runCatching {
-            val componentId = "${context.packageName}/${AutoLedgerAccessibilityService::class.java.name}"
-            val current = Settings.Secure.getString(
-                context.contentResolver,
-                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
-            ).orEmpty()
-            val list = current.split(':').filter { it.isNotBlank() }.toMutableList()
-            val alreadyInList = list.any {
-                it.equals(componentId, ignoreCase = true) ||
-                    it.equals("${context.packageName}/.capture.AutoLedgerAccessibilityService", ignoreCase = true)
-            }
-            if (!alreadyInList) {
-                list.add(componentId)
-                Settings.Secure.putString(
-                    context.contentResolver,
-                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
-                    list.joinToString(":")
-                )
-            } else if (!AutoLedgerAccessibilityService.isConnected.value) {
-                // Re-write setting once to jolt AccessibilityManagerService out of zombie state
-                val withoutSelf = list.filterNot {
-                    it.equals(componentId, ignoreCase = true) ||
-                        it.equals("${context.packageName}/.capture.AutoLedgerAccessibilityService", ignoreCase = true)
+            when (step) {
+                AccessibilityKeeperPlan.Step.ADD -> {
+                    val latest = Settings.Secure.getString(
+                        appCtx.contentResolver,
+                        Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+                    )
+                    Settings.Secure.putString(
+                        appCtx.contentResolver,
+                        Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+                        plan.withMe(latest)
+                    )
+                    Settings.Secure.putInt(appCtx.contentResolver, Settings.Secure.ACCESSIBILITY_ENABLED, 1)
                 }
-                Settings.Secure.putString(
-                    context.contentResolver,
-                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
-                    withoutSelf.joinToString(":")
-                )
-                Settings.Secure.putString(
-                    context.contentResolver,
-                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
-                    (withoutSelf + componentId).joinToString(":")
-                )
+                AccessibilityKeeperPlan.Step.REBIND -> {
+                    val latest = Settings.Secure.getString(
+                        appCtx.contentResolver,
+                        Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+                    )
+                    Settings.Secure.putString(
+                        appCtx.contentResolver,
+                        Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+                        plan.withoutMe(latest)
+                    )
+                    SystemClock.sleep(AccessibilityKeeperPlan.REBIND_GAP_MS)
+                    val afterGap = Settings.Secure.getString(
+                        appCtx.contentResolver,
+                        Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+                    )
+                    Settings.Secure.putString(
+                        appCtx.contentResolver,
+                        Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+                        plan.withMe(afterGap)
+                    )
+                    Settings.Secure.putInt(appCtx.contentResolver, Settings.Secure.ACCESSIBILITY_ENABLED, 1)
+                }
+                AccessibilityKeeperPlan.Step.NONE -> return@runCatching false
             }
-            Settings.Secure.putInt(context.contentResolver, Settings.Secure.ACCESSIBILITY_ENABLED, 1)
             true
         }.getOrDefault(false)
     }
@@ -283,17 +326,17 @@ object PermissionGuardHelper {
         val brand = "${Build.MANUFACTURER} ${Build.BRAND}".lowercase()
         return when {
             brand.contains("xiaomi") || brand.contains("redmi") || brand.contains("poco") ->
-                "小米/HyperOS 彻底不断线必做 3 步：1) 点下方「自启动」开启自动记账；2) 点「省电无限制」设为无限制（与系统电池优化是两个独立开关）；3) 保持下方「隐藏最近任务卡片」开启（彻底不进多任务列表，清后台不会误杀）。"
+                "小米/HyperOS 防清后台不断线（免 Wi-Fi / 免 Root）：1) 开启下方「防清后台增强保护（静音音频 / 低功耗定位）」；2) 点「① 自启动」开启 + 点「② 省电无限制」设为无限制；3) 多任务页长按卡片加锁。"
             brand.contains("huawei") || brand.contains("honor") ->
-                "华为/荣耀防清后台必做：1) 开启「隐藏最近任务卡片」；2) 点「开启自启动」→ 关闭自动管理，手动全开「允许自启动、允许关联启动、允许后台活动」。"
+                "华为/荣耀防清后台建议：1) 开启下方「防清后台增强保护」；2) 点「开启自启动」→ 关闭自动管理，手动全开「允许自启动、允许关联启动、允许后台活动」。"
             brand.contains("oppo") || brand.contains("oneplus") || brand.contains("realme") ->
-                "OPPO/一加/真我防清后台必做：1) 开启「隐藏最近任务卡片」；2) 应用详情 → 耗电管理 → 开启「允许完全后台行为」与「允许自启动」。"
+                "OPPO/一加/真我防清后台建议：1) 开启下方「防清后台增强保护」；2) 应用详情 → 耗电管理 → 开启「允许完全后台行为」与「允许自启动」。"
             brand.contains("vivo") || brand.contains("iqoo") ->
-                "vivo/iQOO 防清后台必做：1) 开启「隐藏最近任务卡片」；2) 点「开启自启动」允许后台高耗电与自启动。"
+                "vivo/iQOO 防清后台建议：1) 开启下方「防清后台增强保护」；2) 点「开启自启动」允许后台高耗电与自启动。"
             brand.contains("samsung") ->
-                "三星防清后台必做：1) 开启「隐藏最近任务卡片」；2) 电池 → 后台使用限制 → 将「自动记账」加入「永不休眠」。"
+                "三星防清后台建议：1) 开启下方「防清后台增强保护」；2) 电池 → 后台使用限制 → 将「自动记账」加入「永不休眠」。"
             else ->
-                "防清后台建议：开启「隐藏最近任务卡片」+「自启动」+「忽略电池优化」，一键清理后台时将跳过本应用，无障碍永不掉线。"
+                "防清后台建议：开启下方「防清后台增强保护」+「自启动」+「忽略电池优化」，一键清理后台时将大幅降低无障碍被杀概率。"
         }
     }
 }

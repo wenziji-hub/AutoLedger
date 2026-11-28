@@ -156,14 +156,16 @@ class PaymentNotificationListenerService : NotificationListenerService() {
         }
 
         /**
-         * Self-heals Xiaomi HyperOS / MIUI "zombie" NotificationListenerService states where the system
-         * permission toggle is ON, yet `NotificationManagerService` dropped the binder and ignores plain `requestRebind()`.
+         * Self-heals disconnected NotificationListenerService states cleanly:
          *
-         * 1. First attempts official `NotificationListenerService.requestRebind()`.
-         * 2. If still disconnected after 750ms (or immediately when `forceToggle = true`), cycles this app's own
-         *    component state (`DISABLED -> ENABLED` via `PackageManager.setComponentEnabledSetting` with `DONT_KILL_APP`)
-         *    and calls `requestRebind()`, forcing `system_server` to drop the dead binder and cleanly rebind automatically
-         *    without requiring the user to toggle the permission switch in System Settings.
+         * 1. Automatic background checks (`forceToggle = false`): ONLY calls official
+         *    `NotificationListenerService.requestRebind()` — matching dsh-Go's `CompanionNotices`.
+         *    Crucially, we do NOT call `PackageManager.setComponentEnabledSetting(DISABLED -> ENABLED)`
+         *    automatically in the background, because toggling any component state broadcasts
+         *    `ACTION_PACKAGE_CHANGED` to `system_server`, which can cause Xiaomi HyperOS's
+         *    `AccessibilityManagerService` to drop or unbind `AutoLedgerAccessibilityService`!
+         * 2. Explicit user-initiated tap on 「一键重连」 (`forceToggle = true`): performs the
+         *    `DISABLED -> ENABLED` cycle + `requestRebind()` to jolt a zombie binder back online.
          */
         fun ensureBoundOrRevive(context: Context, forceToggle: Boolean = false): Boolean {
             val appCtx = context.applicationContext
@@ -179,12 +181,6 @@ class PaymentNotificationListenerService : NotificationListenerService() {
 
             if (forceToggle) {
                 toggleComponentToForceSystemRebind(appCtx, bypassCooldown = true)
-            } else {
-                mainHandler.postDelayed({
-                    if (!_isConnected.value) {
-                        toggleComponentToForceSystemRebind(appCtx, bypassCooldown = false)
-                    }
-                }, 750L)
             }
             return true
         }

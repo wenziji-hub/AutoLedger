@@ -1,6 +1,7 @@
 package com.moneyremember.autoledger.capture
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.AlarmManager
 import android.app.Notification
 import android.app.PendingIntent
@@ -11,8 +12,12 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.location.LocationManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -26,18 +31,42 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 class CaptureGuardService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var unlockReceiverRegistered = false
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val silentAudio = SilentBackgroundAudio()
+    private lateinit var approxLocation: ApproximateBackgroundLocation
 
-    private val screenUnlockReceiver = object : BroadcastReceiver() {
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var receiverRegistered = false
+    private var locationForegroundActive = false
+    private var silentAudioRequested = false
+    private var locationGuardRequested = false
+    private var silentAudioFailed = false
+    private var locationGuardFailed = false
+
+    @Volatile
+    private var lastTodayCount: Int = 0
+
+    @Volatile
+    private var lastTodayExpenseCents: Long = 0L
+
+    private val systemEventReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == Intent.ACTION_USER_PRESENT) {
-                runSelfHealCheck()
+            when (intent?.action) {
+                Intent.ACTION_USER_PRESENT -> {
+                    scheduleSelfHealCheck()
+                    mainHandler.post { applyEnhancedProtectionOnMain() }
+                }
+                LocationManager.MODE_CHANGED_ACTION -> {
+                    mainHandler.post { applyEnhancedProtectionOnMain() }
+                }
             }
         }
     }
@@ -46,85 +75,271 @@ class CaptureGuardService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        activeInstance = this
         isRunning = true
-        registerUnlockReceiver()
+        approxLocation = ApproximateBackgroundLocation(
+            appContext = applicationContext,
+            setLocationForegroundType = { enable -> promoteForegroundOnMain(withLocation = enable) },
+            onStateInvalidated = { mainHandler.post { applyEnhancedProtectionOnMain() } }
+        )
+        registerSystemReceiver()
         GuardWatchdogJobService.schedule(applicationContext)
+        observeProtectionSettings()
         startSelfHealWatchdog()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        activeInstance = this
         isRunning = true
-        val notification = buildGuardNotification(todayCount = 0, todayExpenseCents = 0L)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            ServiceCompat.startForeground(
-                this,
-                GUARD_NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-            )
-        } else {
-            startForeground(GUARD_NOTIFICATION_ID, notification)
-        }
 
-        updateLiveStats()
-        runSelfHealCheck()
+        // Always satisfy startForeground immediately with safe SPECIAL_USE base type first,
+        // then dynamically promote to SPECIAL_USE|LOCATION only when explicitly enabled & permitted.
+        promoteForegroundOnMain(withLocation = locationForegroundActive)
+
+        when (intent?.action) {
+            ACTION_REFRESH_PROTECTION -> {
+                refreshSettingsAndApplyProtection()
+            }
+            else -> {
+                refreshSettingsAndApplyProtection()
+                updateLiveStats()
+                scheduleSelfHealCheck()
+            }
+        }
         return START_STICKY
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         super.onTaskRemoved(rootIntent)
-        // User swiped the app or tapped Clear Recents: schedule double resurrection & revive notification listener
-        scheduleResurrection(applicationContext, delayMs = 1200L, requestCode = 4001)
-        scheduleResurrection(applicationContext, delayMs = 4500L, requestCode = 4002)
+        // Re-affirm watchdog & gentle rebind (NEVER toggle PackageManager component state here,
+        // because ACTION_PACKAGE_CHANGED can cause HyperOS AccessibilityManagerService to drop our service!)
         GuardWatchdogJobService.schedule(applicationContext)
         PaymentNotificationListenerService.ensureBoundOrRevive(applicationContext, forceToggle = false)
+        // Only schedule fallback resurrection alarm if neither enhanced keep-alive mechanism is active,
+        // avoiding unnecessary background alarm wakeups while still recovering when needed.
+        if (!silentAudio.isPlaying && !approxLocation.isRegistered) {
+            scheduleResurrection(applicationContext, delayMs = 2000L, requestCode = 4001)
+        }
     }
 
     override fun onDestroy() {
         isRunning = false
-        unregisterUnlockReceiver()
+        if (activeInstance === this) {
+            activeInstance = null
+        }
+        unregisterSystemReceiver()
+        silentAudio.stop()
+        if (::approxLocation.isInitialized) {
+            approxLocation.stop(resetForegroundType = false)
+        }
+        releaseWakeLock()
+        locationForegroundActive = false
+        publishProtectionStatus()
         super.onDestroy()
         scope.cancel()
         if (!userExplicitlyStopped) {
             scheduleResurrection(applicationContext, delayMs = 1800L, requestCode = 4001)
-            scheduleResurrection(applicationContext, delayMs = 5500L, requestCode = 4002)
             GuardWatchdogJobService.schedule(applicationContext)
         }
     }
 
-    private fun registerUnlockReceiver() {
-        if (unlockReceiverRegistered) return
-        runCatching {
-            val filter = IntentFilter(Intent.ACTION_USER_PRESENT)
-            ContextCompat.registerReceiver(
-                this,
-                screenUnlockReceiver,
-                filter,
-                ContextCompat.RECEIVER_NOT_EXPORTED
-            )
-            unlockReceiverRegistered = true
+    private fun observeProtectionSettings() {
+        scope.launch {
+            AutoLedgerApp.instance.settingsStore.settingsFlow.collect { s ->
+                mainHandler.post {
+                    val audioChanged = silentAudioRequested != s.silentAudioGuardEnabled
+                    val locChanged = locationGuardRequested != s.locationGuardEnabled
+                    silentAudioRequested = s.silentAudioGuardEnabled
+                    locationGuardRequested = s.locationGuardEnabled
+                    if (audioChanged) silentAudioFailed = false
+                    if (locChanged) locationGuardFailed = false
+                    applyEnhancedProtectionOnMain()
+                }
+            }
         }
     }
 
-    private fun unregisterUnlockReceiver() {
-        if (!unlockReceiverRegistered) return
-        runCatching { unregisterReceiver(screenUnlockReceiver) }
-        unlockReceiverRegistered = false
+    private fun refreshSettingsAndApplyProtection() {
+        scope.launch {
+            runCatching {
+                val s = AutoLedgerApp.instance.settingsStore.current()
+                mainHandler.post {
+                    silentAudioRequested = s.silentAudioGuardEnabled
+                    locationGuardRequested = s.locationGuardEnabled
+                    silentAudioFailed = false
+                    locationGuardFailed = false
+                    applyEnhancedProtectionOnMain()
+                }
+            }
+        }
+    }
+
+    private fun applyEnhancedProtectionOnMain() {
+        if (!isRunning || activeInstance !== this) return
+
+        // 1. Silent Background Audio Protection (dsh-Go SilentBackgroundAudio pattern)
+        if (silentAudioRequested) {
+            if (!silentAudio.isPlaying) {
+                silentAudioFailed = !silentAudio.start()
+            } else {
+                silentAudioFailed = false
+            }
+        } else {
+            silentAudio.stop()
+            silentAudioFailed = false
+        }
+
+        // 2. Coarse Background Location FGS Protection (dsh-Go ApproximateBackgroundLocation pattern)
+        val canUseLocation = locationGuardRequested &&
+            approxLocation.hasBackgroundLocation() &&
+            approxLocation.isSystemLocationEnabled
+        if (canUseLocation) {
+            if (!approxLocation.isRegistered) {
+                locationGuardFailed = !approxLocation.start()
+            } else {
+                locationGuardFailed = false
+            }
+        } else {
+            approxLocation.stop(resetForegroundType = true)
+            locationGuardFailed = false
+        }
+
+        // 3. Lightweight PARTIAL_WAKE_LOCK while either enhanced protection is active
+        if (silentAudio.isPlaying || approxLocation.isRegistered) {
+            acquireWakeLock()
+        } else {
+            releaseWakeLock()
+        }
+
+        publishProtectionStatus()
+        postGuardNotificationNow()
+    }
+
+    private fun promoteForegroundOnMain(withLocation: Boolean): Boolean {
+        val notification = buildGuardNotification(lastTodayCount, lastTodayExpenseCents)
+        val allowLocation = withLocation && ApproximateBackgroundLocation.hasBackgroundLocation(applicationContext)
+        return try {
+            when {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> {
+                    val baseType = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                    val locType = if (allowLocation) ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION else 0
+                    ServiceCompat.startForeground(this, GUARD_NOTIFICATION_ID, notification, baseType or locType)
+                }
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q -> {
+                    val locType = if (allowLocation) {
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+                    } else {
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_NONE
+                    }
+                    ServiceCompat.startForeground(this, GUARD_NOTIFICATION_ID, notification, locType)
+                }
+                else -> {
+                    startForeground(GUARD_NOTIFICATION_ID, notification)
+                }
+            }
+            locationForegroundActive = allowLocation
+            true
+        } catch (_: Throwable) {
+            if (allowLocation) {
+                // Fallback safely to SPECIAL_USE if OS rejects LOCATION promotion
+                runCatching {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                        ServiceCompat.startForeground(
+                            this,
+                            GUARD_NOTIFICATION_ID,
+                            notification,
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                        )
+                    } else {
+                        startForeground(GUARD_NOTIFICATION_ID, notification)
+                    }
+                }
+                locationForegroundActive = false
+            }
+            false
+        }
+    }
+
+    @SuppressLint("WakelockTimeout")
+    private fun acquireWakeLock() {
+        if (wakeLock?.isHeld == true) return
+        runCatching {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "$packageName:guard").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }
+    }
+
+    private fun releaseWakeLock() {
+        runCatching {
+            wakeLock?.let { if (it.isHeld) it.release() }
+        }
+        wakeLock = null
+    }
+
+    private fun publishProtectionStatus() {
+        val hasCoarse = ApproximateBackgroundLocation.hasCoarseLocation(applicationContext)
+        val hasBg = ApproximateBackgroundLocation.hasBackgroundLocation(applicationContext)
+        val locSysOn = ApproximateBackgroundLocation.isSystemLocationEnabled(applicationContext)
+        val audioRunning = isRunning && silentAudio.isPlaying
+        val locRunning = isRunning && ::approxLocation.isInitialized && approxLocation.isRegistered && hasBg && locSysOn
+        _protectionStatus.value = BackgroundProtectionStatus(
+            silentAudioEnabled = silentAudioRequested,
+            silentAudioActive = audioRunning,
+            silentAudioFailed = silentAudioRequested && silentAudioFailed,
+            locationGuardEnabled = locationGuardRequested,
+            locationGuardActive = locRunning,
+            locationGuardFailed = locationGuardRequested && locationGuardFailed,
+            hasCoarseLocation = hasCoarse,
+            hasBackgroundLocation = hasBg,
+            systemLocationEnabled = locSysOn,
+            wakeLockHeld = wakeLock?.isHeld == true
+        )
+    }
+
+    private fun registerSystemReceiver() {
+        if (receiverRegistered) return
+        runCatching {
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_USER_PRESENT)
+                addAction(LocationManager.MODE_CHANGED_ACTION)
+            }
+            ContextCompat.registerReceiver(
+                this,
+                systemEventReceiver,
+                filter,
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            receiverRegistered = true
+        }
+    }
+
+    private fun unregisterSystemReceiver() {
+        if (!receiverRegistered) return
+        runCatching { unregisterReceiver(systemEventReceiver) }
+        receiverRegistered = false
     }
 
     private fun startSelfHealWatchdog() {
         scope.launch {
             while (isActive) {
                 delay(WATCHDOG_INTERVAL_MS)
-                runSelfHealCheck()
+                runSelfHealCheckSuspend()
             }
         }
     }
 
-    private fun runSelfHealCheck() {
+    private fun scheduleSelfHealCheck() {
+        scope.launch {
+            runSelfHealCheckSuspend()
+        }
+    }
+
+    private suspend fun runSelfHealCheckSuspend() {
         if (userExplicitlyStopped) return
-        val notifConnectedBefore = PaymentNotificationListenerService.isConnected.value
-        if (!notifConnectedBefore) {
+        if (!PaymentNotificationListenerService.isConnected.value) {
             PaymentNotificationListenerService.ensureBoundOrRevive(applicationContext, forceToggle = false)
         }
         if (!AutoLedgerAccessibilityService.isConnected.value) {
@@ -136,19 +351,26 @@ class CaptureGuardService : Service() {
     private fun updateLiveStats() {
         scope.launch {
             runCatching {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                    ContextCompat.checkSelfPermission(
-                        this@CaptureGuardService,
-                        Manifest.permission.POST_NOTIFICATIONS
-                    ) != PackageManager.PERMISSION_GRANTED
-                ) {
-                    return@launch
-                }
                 val (count, expenseCents) = AutoLedgerApp.instance.repository.getTodaySummary()
-                val notif = buildGuardNotification(count, expenseCents)
-                NotificationManagerCompat.from(this@CaptureGuardService)
-                    .notify(GUARD_NOTIFICATION_ID, notif)
+                lastTodayCount = count
+                lastTodayExpenseCents = expenseCents
+                postGuardNotificationNow()
             }
+        }
+    }
+
+    private fun postGuardNotificationNow() {
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(
+                    this,
+                    Manifest.permission.POST_NOTIFICATIONS
+                ) != PackageManager.PERMISSION_GRANTED
+            ) {
+                return
+            }
+            val notif = buildGuardNotification(lastTodayCount, lastTodayExpenseCents)
+            NotificationManagerCompat.from(this).notify(GUARD_NOTIFICATION_ID, notif)
         }
     }
 
@@ -167,17 +389,27 @@ class CaptureGuardService : Service() {
         val notifOk = PaymentNotificationListenerService.isConnected.value
         val guardBadge = when {
             a11yOk && notifOk -> "双引擎防漏守护中"
-            a11yOk -> "无障碍守护中（正在自动重连通知监听）"
-            notifOk -> "通知守护中（无障碍未连接，点此检查）"
-            else -> "待开启核心权限（点此一键配置）"
+            a11yOk -> "无障碍守护中（等待通知监听）"
+            notifOk -> "通知守护中（无障碍未连接）"
+            else -> "待开启核心权限（点此配置）"
+        }
+
+        val audioOn = silentAudio.isPlaying
+        val locOn = ::approxLocation.isInitialized && approxLocation.isRegistered
+        val shieldSuffix = when {
+            audioOn && locOn -> " · 静音+定位防杀"
+            locOn -> " · 定位防杀"
+            audioOn -> " · 静音防杀"
+            else -> ""
         }
 
         return NotificationCompat.Builder(this, AutoLedgerApp.CHANNEL_GUARD)
             .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
-            .setContentTitle("自动记账 · $guardBadge")
+            .setContentTitle("自动记账 · $guardBadge$shieldSuffix")
             .setContentText("今日已自动记录 $todayCount 笔 · 支出 ${MoneyFormat.formatYuan(todayExpenseCents)}")
             .setOngoing(true)
             .setSilent(true)
+            .setOnlyAlertOnce(true)
             .setContentIntent(pi)
             .build()
     }
@@ -187,6 +419,10 @@ class CaptureGuardService : Service() {
         private const val SERVICE_DROP_ALERT_ID = 1002
         private const val WATCHDOG_INTERVAL_MS = 45_000L
         const val ACTION_RESURRECT_GUARD = "com.moneyremember.autoledger.ACTION_RESURRECT_GUARD"
+        private const val ACTION_REFRESH_PROTECTION = "com.moneyremember.autoledger.ACTION_REFRESH_PROTECTION"
+
+        @Volatile
+        private var activeInstance: CaptureGuardService? = null
 
         @Volatile
         var isRunning: Boolean = false
@@ -194,6 +430,9 @@ class CaptureGuardService : Service() {
 
         @Volatile
         private var userExplicitlyStopped: Boolean = false
+
+        private val _protectionStatus = MutableStateFlow(BackgroundProtectionStatus())
+        val protectionStatus: StateFlow<BackgroundProtectionStatus> = _protectionStatus
 
         fun start(context: Context) {
             userExplicitlyStopped = false
@@ -212,9 +451,54 @@ class CaptureGuardService : Service() {
 
         fun refreshNotification(context: Context) {
             if (userExplicitlyStopped) return
+            val runningService = activeInstance
+            if (runningService != null && isRunning) {
+                runningService.updateLiveStats()
+                return
+            }
             val intent = Intent(context.applicationContext, CaptureGuardService::class.java)
             runCatching {
                 ContextCompat.startForegroundService(context.applicationContext, intent)
+            }
+        }
+
+        /** Safe from background onDestroy paths: updates notification ONLY if service is already running. */
+        fun updateNotificationIfRunning(context: Context) {
+            val runningService = activeInstance
+            if (runningService != null && isRunning) {
+                runningService.updateLiveStats()
+            }
+        }
+
+        fun refreshProtection(context: Context, silentAudioEnabled: Boolean? = null, locationGuardEnabled: Boolean? = null) {
+            val appCtx = context.applicationContext
+            val runningService = activeInstance
+            if (runningService != null && isRunning) {
+                runningService.mainHandler.post {
+                    silentAudioEnabled?.let {
+                        runningService.silentAudioRequested = it
+                        runningService.silentAudioFailed = false
+                    }
+                    locationGuardEnabled?.let {
+                        runningService.locationGuardRequested = it
+                        runningService.locationGuardFailed = false
+                    }
+                    runningService.applyEnhancedProtectionOnMain()
+                }
+            } else {
+                val cur = _protectionStatus.value
+                _protectionStatus.value = cur.copy(
+                    silentAudioEnabled = silentAudioEnabled ?: cur.silentAudioEnabled,
+                    silentAudioActive = false,
+                    silentAudioFailed = false,
+                    locationGuardEnabled = locationGuardEnabled ?: cur.locationGuardEnabled,
+                    locationGuardActive = false,
+                    locationGuardFailed = false,
+                    hasCoarseLocation = ApproximateBackgroundLocation.hasCoarseLocation(appCtx),
+                    hasBackgroundLocation = ApproximateBackgroundLocation.hasBackgroundLocation(appCtx),
+                    systemLocationEnabled = ApproximateBackgroundLocation.isSystemLocationEnabled(appCtx),
+                    wakeLockHeld = false
+                )
             }
         }
 
@@ -258,7 +542,7 @@ class CaptureGuardService : Service() {
             val notif = NotificationCompat.Builder(context, AutoLedgerApp.CHANNEL_CAPTURE_ALERT)
                 .setSmallIcon(android.R.drawable.ic_dialog_alert)
                 .setContentTitle("自动记账「$serviceName」已被系统清理")
-                .setContentText("请点击恢复，并在小米应用详情中开启「自启动」与「省电策略→无限制」。")
+                .setContentText("建议开启「防漏 → 防清后台增强保护（静音音频/低功耗定位）」并在多任务页加锁。")
                 .setAutoCancel(true)
                 .setContentIntent(pi)
                 .build()

@@ -92,15 +92,22 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
         clearPendingCallbacks()
     }
 
+    override fun onUnbind(intent: android.content.Intent?): Boolean {
+        _isConnected.value = false
+        _canTakeScreenshot.value = false
+        clearPendingCallbacks()
+        CaptureGuardService.updateNotificationIfRunning(applicationContext)
+        return super.onUnbind(intent)
+    }
+
     override fun onDestroy() {
         super.onDestroy()
         _isConnected.value = false
         _canTakeScreenshot.value = false
         clearPendingCallbacks()
         kindaOcrHelper.close()
-        CaptureGuardService.scheduleResurrection(applicationContext, delayMs = 1500L)
         GuardWatchdogJobService.schedule(applicationContext)
-        CaptureGuardService.refreshNotification(applicationContext)
+        CaptureGuardService.updateNotificationIfRunning(applicationContext)
         CaptureGuardService.postServiceInterruptedAlert(applicationContext, "无障碍服务")
     }
 

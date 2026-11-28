@@ -90,6 +90,7 @@ fun GuardCenterScreen(
     viewModel: LedgerViewModel,
     onRequestSmsPermission: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
+    onRequestLocationGuardPermission: () -> Unit,
     onPickOfficialBillCsv: () -> Unit
 ) {
     val context = LocalContext.current
@@ -99,6 +100,7 @@ fun GuardCenterScreen(
     val captureLogs by viewModel.captureLogs.collectAsState()
     val updateState by viewModel.updateState.collectAsState()
     val shizukuState by viewModel.shizukuState.collectAsState()
+    val bgProtection by viewModel.backgroundProtectionStatus.collectAsState()
     val pendingZipImport by viewModel.pendingZipImport.collectAsState()
     val emailSyncState by viewModel.emailSyncState.collectAsState()
 
@@ -361,6 +363,220 @@ fun GuardCenterScreen(
                     ) {
                         Text("③ 打开手机管家（设置 → 加速优化 → 锁定任务 + 锁屏清理改从不）", fontSize = 12.sp)
                     }
+                }
+            }
+        }
+
+        // 2.2 Enhanced Non-Root / Zero-Wi-Fi Background Protection Card (Ported from dsh-Go)
+        item {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    val shieldBadgeText = when {
+                        bgProtection.silentAudioActive && bgProtection.locationGuardActive -> "双保护运行中"
+                        bgProtection.locationGuardActive -> "定位保护运行中"
+                        bgProtection.silentAudioActive -> "静音保护运行中"
+                        settings.silentAudioGuardEnabled || settings.locationGuardEnabled -> "待完成授权"
+                        else -> "推荐开启"
+                    }
+                    val shieldBadgeColor = when {
+                        bgProtection.isAnyEnhancedProtectionActive -> IncomeGreen
+                        settings.silentAudioGuardEnabled || settings.locationGuardEnabled -> WarningAmber
+                        else -> TealPrimary
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "防清后台增强保护（免 Wi-Fi）",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "防止小米/HyperOS 清理后台或息屏杀掉进程导致无障碍自动关闭（免 Root、免 Shizuku）",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = shieldBadgeText,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = shieldBadgeColor,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(shieldBadgeColor.copy(alpha = 0.13f))
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+
+                    HorizontalDivider()
+
+                    // Toggle 1: Silent Background Audio (Zero permissions)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = "静音音频防杀保护",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                val audioTagText = when {
+                                    bgProtection.silentAudioActive -> "运行中"
+                                    bgProtection.silentAudioFailed -> "设备受限"
+                                    settings.silentAudioGuardEnabled -> "启动中"
+                                    else -> "免权限"
+                                }
+                                val audioTagColor = when {
+                                    bgProtection.silentAudioActive -> IncomeGreen
+                                    bgProtection.silentAudioFailed -> ExpenseRed
+                                    else -> TealPrimary
+                                }
+                                Text(
+                                    text = audioTagText,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = audioTagColor,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(audioTagColor.copy(alpha = 0.12f))
+                                        .padding(horizontal = 6.dp, vertical = 1.dp)
+                                )
+                            }
+                            Text(
+                                text = "循环无声空音轨（不占音频焦点，绝不打断音乐、视频与微信语音），系统清后台时自动跳过本应用",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = settings.silentAudioGuardEnabled,
+                            onCheckedChange = { viewModel.toggleSilentAudioGuard(it) }
+                        )
+                    }
+
+                    HorizontalDivider()
+
+                    // Toggle 2: Coarse Background Location FGS Protection
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = "后台低功耗定位保护",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                val locTagText = when {
+                                    bgProtection.locationGuardActive -> "运行中"
+                                    !settings.locationGuardEnabled -> "最强防杀"
+                                    !bgProtection.hasCoarseLocation -> "待授权位置"
+                                    !bgProtection.hasBackgroundLocation -> "需始终允许"
+                                    !bgProtection.systemLocationEnabled -> "系统定位已关"
+                                    bgProtection.locationGuardFailed -> "暂不可用"
+                                    else -> "启动中"
+                                }
+                                val locTagColor = when {
+                                    bgProtection.locationGuardActive -> IncomeGreen
+                                    !settings.locationGuardEnabled -> TealPrimary
+                                    bgProtection.locationGuardFailed -> ExpenseRed
+                                    else -> WarningAmber
+                                }
+                                Text(
+                                    text = locTagText,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = locTagColor,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(locTagColor.copy(alpha = 0.12f))
+                                        .padding(horizontal = 6.dp, vertical = 1.dp)
+                                )
+                            }
+                            Text(
+                                text = "升级为低功耗定位前台服务（60 秒网络粗略心跳、不开 GPS、绝不读取/保存或上传坐标），清后台与锁屏最难被杀",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = settings.locationGuardEnabled,
+                            onCheckedChange = { enabled ->
+                                viewModel.toggleLocationGuard(enabled)
+                                if (enabled && (!bgProtection.hasBackgroundLocation || !bgProtection.systemLocationEnabled)) {
+                                    onRequestLocationGuardPermission()
+                                }
+                            }
+                        )
+                    }
+
+                    if (settings.locationGuardEnabled && !bgProtection.locationGuardActive) {
+                        val actionText = when {
+                            !bgProtection.hasCoarseLocation -> "去授予「大致位置」权限"
+                            !bgProtection.hasBackgroundLocation -> "去将位置权限设为「始终允许」（关键）"
+                            !bgProtection.systemLocationEnabled -> "去开启手机「位置信息」开关"
+                            else -> "重新检查定位保护状态"
+                        }
+                        OutlinedButton(
+                            onClick = onRequestLocationGuardPermission,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(actionText, fontSize = 12.sp)
+                        }
+                        if (bgProtection.hasCoarseLocation && !bgProtection.hasBackgroundLocation) {
+                            TextButton(
+                                onClick = { PermissionGuardHelper.openAppDetailsSettings(context) },
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                            ) {
+                                Text("若未弹出选项，点此进应用详情 → 权限管理 → 位置信息 → 始终允许 →", fontSize = 11.sp)
+                            }
+                        }
+                    }
+
+                    Text(
+                        text = buildString {
+                            append("说明：开启任意一项后将自动持有轻量 CPU 唤醒锁防息屏冻结")
+                            if (bgProtection.wakeLockHeld) append("（唤醒锁运行中）")
+                            append("；可能略微增加极少量耗电，关闭开关后立即彻底释放全部资源。")
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                            .padding(10.dp)
+                    )
                 }
             }
         }

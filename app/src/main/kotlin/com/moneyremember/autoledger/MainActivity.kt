@@ -41,8 +41,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import com.moneyremember.autoledger.capture.ApproximateBackgroundLocation
 import com.moneyremember.autoledger.capture.CaptureGuardService
 import com.moneyremember.autoledger.capture.PaymentNotificationListenerService
+import com.moneyremember.autoledger.capture.PermissionGuardHelper
 import com.moneyremember.autoledger.shizuku.ShizukuGuardManager
 import com.moneyremember.autoledger.ui.components.DockDestination
 import com.moneyremember.autoledger.ui.components.FloatingPillDock
@@ -60,7 +62,7 @@ class MainActivity : ComponentActivity() {
     private val viewModel: LedgerViewModel by viewModels()
 
     @Volatile
-    private var cachedExcludeFromRecents: Boolean = true
+    private var cachedExcludeFromRecents: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -92,6 +94,11 @@ class MainActivity : ComponentActivity() {
             if (s.autoCaptureEnabled && s.foregroundGuardEnabled) {
                 CaptureGuardService.start(this@MainActivity)
             }
+            CaptureGuardService.refreshProtection(
+                this@MainActivity,
+                silentAudioEnabled = s.silentAudioGuardEnabled,
+                locationGuardEnabled = s.locationGuardEnabled
+            )
         }
     }
 
@@ -160,6 +167,29 @@ private fun AutoLedgerMainShell(viewModel: LedgerViewModel) {
         contract = ActivityResultContracts.RequestPermission()
     ) { viewModel.refreshHealthStatus() }
 
+    val context = androidx.compose.ui.platform.LocalContext.current
+
+    val backgroundLocationPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) {
+        viewModel.refreshBackgroundProtection()
+    }
+
+    val coarseLocationPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        viewModel.refreshBackgroundProtection()
+        if (granted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+            !ApproximateBackgroundLocation.hasBackgroundLocation(context)
+        ) {
+            runCatching {
+                backgroundLocationPermLauncher.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+            }.onFailure {
+                PermissionGuardHelper.openAppDetailsSettings(context)
+            }
+        }
+    }
+
     val csvPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -199,6 +229,27 @@ private fun AutoLedgerMainShell(viewModel: LedgerViewModel) {
                 onRequestNotificationPermission = {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    }
+                },
+                onRequestLocationGuardPermission = {
+                    when {
+                        !ApproximateBackgroundLocation.hasCoarseLocation(context) -> {
+                            coarseLocationPermLauncher.launch(Manifest.permission.ACCESS_COARSE_LOCATION)
+                        }
+                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                            !ApproximateBackgroundLocation.hasBackgroundLocation(context) -> {
+                            runCatching {
+                                backgroundLocationPermLauncher.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+                            }.onFailure {
+                                PermissionGuardHelper.openAppDetailsSettings(context)
+                            }
+                        }
+                        !ApproximateBackgroundLocation.isSystemLocationEnabled(context) -> {
+                            PermissionGuardHelper.openLocationSourceSettings(context)
+                        }
+                        else -> {
+                            viewModel.refreshBackgroundProtection()
+                        }
                     }
                 },
                 onPickOfficialBillCsv = {
