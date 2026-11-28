@@ -1,6 +1,7 @@
 package com.moneyremember.autoledger.data.db
 
 import android.content.Context
+import androidx.annotation.VisibleForTesting
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
@@ -44,7 +45,9 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
-        private fun buildDatabase(context: Context): AppDatabase {
+        /** The production builder; exposed so migration tests exercise the exact wiring users get on upgrade. */
+        @VisibleForTesting(otherwise = VisibleForTesting.PRIVATE)
+        internal fun buildDatabase(context: Context): AppDatabase {
             return Room.databaseBuilder(context, AppDatabase::class.java, "auto_ledger.db")
                 .addMigrations(MIGRATION_1_2)
                 .addCallback(object : Callback() {

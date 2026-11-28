@@ -125,4 +125,18 @@ dependencies {
     implementation(libs.shizuku.provider)
 
     debugImplementation(libs.androidx.compose.ui.tooling)
+
+    // JVM unit tests that need real Android SQLite (Room migration tests) run on Robolectric: no device/emulator needed
+    testImplementation(libs.junit4)
+    testImplementation(libs.robolectric)
+}
+
+// Robolectric fetches its android-all runtime jar on first use; route it through the same Aliyun mirror as
+// settings.gradle.kts (override with -ProbolectricRepoUrl=https://repo1.maven.org/maven2 outside mainland China).
+val robolectricRepoUrl = providers.gradleProperty("robolectricRepoUrl")
+    .orElse("https://maven.aliyun.com/repository/public")
+
+tasks.withType<Test>().configureEach {
+    maxHeapSize = "2g"
+    systemProperty("robolectric.dependency.repo.url", robolectricRepoUrl.get())
 }

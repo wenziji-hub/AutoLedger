@@ -22,6 +22,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.TextObfuscationMode
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CloudDownload
@@ -41,6 +43,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedSecureTextField
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -58,8 +61,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.moneyremember.autoledger.BuildConfig
@@ -114,7 +115,9 @@ fun GuardCenterScreen(
 
     var showEmailSyncPanel by remember { mutableStateOf(settings.emailAddress.isNotBlank()) }
     var emailInput by remember(settings.emailAddress) { mutableStateOf(settings.emailAddress) }
-    var emailAuthInput by remember(settings.emailAuthCode) { mutableStateOf(settings.emailAuthCode) }
+    // State-based secure input (replaces the deprecated PasswordVisualTransformation path); re-seeded whenever the
+    // persisted auth code changes, exactly like the other remember(settings.x) inputs on this screen.
+    val emailAuthState = remember(settings.emailAuthCode) { TextFieldState(settings.emailAuthCode) }
     var emailHostInput by remember(settings.emailImapHost) { mutableStateOf(settings.emailImapHost) }
     var emailPortInput by remember(settings.emailImapPort) { mutableStateOf(settings.emailImapPort.toString()) }
     var zipPwdInput by remember(settings.lastBillZipPassword) { mutableStateOf(settings.lastBillZipPassword) }
@@ -890,17 +893,15 @@ fun GuardCenterScreen(
                             modifier = Modifier.fillMaxWidth()
                         )
 
-                        OutlinedTextField(
-                            value = emailAuthInput,
-                            onValueChange = { emailAuthInput = it },
+                        OutlinedSecureTextField(
+                            state = emailAuthState,
                             label = { Text("IMAP 授权码（非邮箱登录密码）") },
-                            visualTransformation = if (showAuthCodePlain) VisualTransformation.None else PasswordVisualTransformation(),
+                            textObfuscationMode = if (showAuthCodePlain) TextObfuscationMode.Visible else TextObfuscationMode.Hidden,
                             trailingIcon = {
                                 TextButton(onClick = { showAuthCodePlain = !showAuthCodePlain }) {
                                     Text(if (showAuthCodePlain) "隐藏" else "显示", fontSize = 11.sp)
                                 }
                             },
-                            singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
 
@@ -961,7 +962,7 @@ fun GuardCenterScreen(
                             OutlinedButton(
                                 onClick = {
                                     val port = emailPortInput.toIntOrNull() ?: 993
-                                    viewModel.saveEmailBillConfig(emailInput, emailAuthInput, emailHostInput, port)
+                                    viewModel.saveEmailBillConfig(emailInput, emailAuthState.text.toString(), emailHostInput, port)
                                     if (zipPwdInput.isNotBlank()) viewModel.saveBillZipPassword(zipPwdInput)
                                 },
                                 modifier = Modifier.weight(1f)
@@ -973,7 +974,7 @@ fun GuardCenterScreen(
                                     val port = emailPortInput.toIntOrNull() ?: 993
                                     viewModel.syncBillFromEmailNow(
                                         email = emailInput,
-                                        authCode = emailAuthInput,
+                                        authCode = emailAuthState.text.toString(),
                                         imapHost = emailHostInput,
                                         imapPort = port,
                                         zipPasswordInput = zipPwdInput
@@ -996,11 +997,11 @@ fun GuardCenterScreen(
                     } else {
                         OutlinedButton(
                             onClick = {
-                                if (emailInput.isNotBlank() && emailAuthInput.isNotBlank()) {
+                                if (emailInput.isNotBlank() && emailAuthState.text.isNotBlank()) {
                                     val port = emailPortInput.toIntOrNull() ?: 993
                                     viewModel.syncBillFromEmailNow(
                                         email = emailInput,
-                                        authCode = emailAuthInput,
+                                        authCode = emailAuthState.text.toString(),
                                         imapHost = emailHostInput,
                                         imapPort = port,
                                         zipPasswordInput = zipPwdInput

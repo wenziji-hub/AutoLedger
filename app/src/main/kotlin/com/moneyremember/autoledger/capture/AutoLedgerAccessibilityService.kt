@@ -23,6 +23,15 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 
 /**
+ * `AccessibilityEvent.TYPE_ANNOUNCEMENT` is deprecated in the API 36 SDK (apps are told to use live regions /
+ * pane titles instead of `announceForAccessibility`), but payment apps built against older SDKs still emit it
+ * for in-app payment results, so capture keeps listening. Referencing it through this single suppressed
+ * constant keeps the build free of deprecation warnings without dropping that capture path.
+ */
+@Suppress("DEPRECATION")
+private const val EVENT_TYPE_ANNOUNCEMENT: Int = AccessibilityEvent.TYPE_ANNOUNCEMENT
+
+/**
  * Full-coverage WeChat 零钱 & multi-platform Accessibility capture engine:
  *
  * 1. WeChat `LauncherUI` (`ChattingUIFragment`) & `ChattingUI`:
@@ -176,7 +185,7 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
         //    routed through the shared NotificationEventDeduplicator so repeated OEM banners/announcements or re-posted
         //    notifications are deduplicated before ever reaching parsers or SQLite.
         if (event.eventType == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED ||
-            event.eventType == AccessibilityEvent.TYPE_ANNOUNCEMENT
+            event.eventType == EVENT_TYPE_ANNOUNCEMENT
         ) {
             val parcelableNotif = if (event.eventType == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED) {
                 event.parcelableData as? Notification
@@ -212,7 +221,7 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
                     postTimeIsSynthetic = true
                 )
             } else if (eventTexts.isNotEmpty()) {
-                val isAnnouncement = event.eventType == AccessibilityEvent.TYPE_ANNOUNCEMENT
+                val isAnnouncement = event.eventType == EVENT_TYPE_ANNOUNCEMENT
                 IncomingNotificationPacket(
                     packageName = pkg,
                     notificationKey = if (isAnnouncement) "a11y_announce:$pkg" else "a11y_toast:$pkg",

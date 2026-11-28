@@ -1,6 +1,7 @@
 package com.moneyremember.autoledger.overlay
 
 import android.Manifest
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
@@ -10,6 +11,7 @@ import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
@@ -148,8 +150,12 @@ class FloatingConfirmOverlay(
      * enriches the same transaction record. Never removes/re-adds the overlay window, never replays
      * the top slide-in animation, never resets user interaction state, and preserves any field
      * the user already edited on the overlay.
+     *
+     * If the capture was surfaced as a fallback notification instead (overlay permission denied or
+     * addView failed), that notification is refreshed in place so it mirrors the merged record too.
      */
     fun updateIfShowing(updated: TransactionEntity) {
+        refreshFallbackNotificationIfActive(updated)
         mainHandler.post {
             val holder = currentHolder ?: return@post
             if (currentView == null || holder.tx.id != updated.id) return@post
@@ -563,7 +569,30 @@ class FloatingConfirmOverlay(
         return holder
     }
 
-    private fun postFallbackNotification(entity: TransactionEntity) {
+    /**
+     * Fallback-mode counterpart of the in-place overlay merge. Re-posts the capture notification under the
+     * same id only while it is still active, so a notification the user already opened or swiped away is
+     * never resurrected, and an id slot reused by another transaction (ids wrap every 500) is never overwritten.
+     */
+    private fun refreshFallbackNotificationIfActive(updated: TransactionEntity) {
+        val notificationId = fallbackNotificationId(updated.id)
+        val active = runCatching {
+            context.getSystemService(NotificationManager::class.java)
+                ?.activeNotifications
+                ?.firstOrNull { sbn ->
+                    sbn.id == notificationId &&
+                        sbn.tag == null &&
+                        sbn.notification.extras.getLong(EXTRA_FALLBACK_TX_ID, NO_TX_ID) == updated.id
+                }
+        }.getOrNull() ?: return
+        // Keep the original timestamp so the refreshed entry neither jumps in the shade nor looks like a new capture
+        postFallbackNotification(updated, postedAtMillis = active.notification.`when`)
+    }
+
+    private fun postFallbackNotification(
+        entity: TransactionEntity,
+        postedAtMillis: Long = System.currentTimeMillis()
+    ) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
@@ -590,11 +619,17 @@ class FloatingConfirmOverlay(
             .setSmallIcon(android.R.drawable.ic_menu_edit)
             .setContentTitle("已自动记账：${entity.category} $sign${MoneyFormat.formatYuan(entity.amountCents)}")
             .setContentText("${entity.merchant} · ${entity.accountName}")
+            // Same "platform · sources" badge as the overlay, so trailing multi-platform merges stay visible here
+            .setSubText(formatBadgeText(entity))
+            .setWhen(postedAtMillis)
+            // In-place refreshes after a merge must not buzz/ring a second time for the same transaction
+            .setOnlyAlertOnce(true)
+            .addExtras(Bundle().apply { putLong(EXTRA_FALLBACK_TX_ID, entity.id) })
             .setAutoCancel(true)
             .setContentIntent(pi)
             .build()
 
-        NotificationManagerCompat.from(context).notify(2000 + (entity.id % 500).toInt(), notif)
+        NotificationManagerCompat.from(context).notify(fallbackNotificationId(entity.id), notif)
     }
 
     private fun pillDrawable(colorHex: String, radiusPx: Int): GradientDrawable {
@@ -610,6 +645,14 @@ class FloatingConfirmOverlay(
             value.toFloat(),
             context.resources.displayMetrics
         ).toInt()
+    }
+
+    private companion object {
+        /** Marks which transaction a fallback notification belongs to (notification ids wrap every 500 transactions). */
+        const val EXTRA_FALLBACK_TX_ID = "com.moneyremember.autoledger.extra.FALLBACK_TX_ID"
+        const val NO_TX_ID = -1L
+
+        fun fallbackNotificationId(txId: Long): Int = 2000 + (txId % 500).toInt()
     }
 
     private data class Quad(val a: String, val b: String, val c: String, val d: String)
