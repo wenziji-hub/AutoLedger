@@ -42,6 +42,7 @@ class WeChatPaymentDraftTracker {
 
     private var activeRedPacketDraft: WeChatPaymentDraft? = null
     private var activeTransferDraft: WeChatPaymentDraft? = null
+    private var activeMerchantQrDraft: WeChatPaymentDraft? = null
     private var latestPaymentMethod: CachedPaymentMethod? = null
 
     @Synchronized
@@ -159,21 +160,32 @@ class WeChatPaymentDraftTracker {
         }
 
         // 3. Outgoing Friend Transfer Input Page (`RemittanceUI` / `RemittanceAdapterUI` / `RemittanceOSUI`)
-        //    (Exclude `RemittanceBusiUI` which is merchant QR scan pay, NOT a friend chat transfer!)
+        //    and Merchant QR Code Scan Input Page (`RemittanceBusiUI` / `RemittanceF2fDynamicCodeUI`)
         val isMerchantQrScanPrepare = clsSimple == "remittancebusiui" || clsSimple == "remittancef2fdynamiccodeui"
         if (isMerchantQrScanPrepare) {
+            val amountCents = extractTransferPrepareAmount(tokens)
             val method = extractPaymentMethod(tokens, joined)
+            val merchant = extractTransferPreparePeer(tokens)
+            if (amountCents != null && amountCents > 0L) {
+                activeMerchantQrDraft = WeChatPaymentDraft(
+                    kind = WeChatDraftKind.MERCHANT_PAY,
+                    amountCents = amountCents,
+                    peerOrMerchant = merchant,
+                    accountHint = method ?: resolveRecentAccountHint(amountCents, timestampMillis),
+                    armedAtMillis = timestampMillis,
+                    passwordSheetSeen = false
+                )
+            }
             if (method != null) {
                 latestPaymentMethod = CachedPaymentMethod(
                     accountHint = method,
                     cardTail = AmountExtractor.extractCardTail(method),
-                    amountCents = extractTransferPrepareAmount(tokens),
+                    amountCents = amountCents,
                     updatedAtMillis = timestampMillis,
                     fromPayCode = false
                 )
-                return WeChatDraftKind.MERCHANT_PAY
             }
-            return null
+            return if (amountCents != null || method != null) WeChatDraftKind.MERCHANT_PAY else null
         }
 
         val isTransferPrepare = (clsSimple.startsWith("remittance") && !clsSimple.contains("detail") && !clsSimple.contains("result")) ||
@@ -264,6 +276,20 @@ class WeChatPaymentDraftTracker {
     }
 
     @Synchronized
+    fun peekActiveMerchantQrDraft(timestampMillis: Long): WeChatPaymentDraft? {
+        pruneExpired(timestampMillis)
+        return activeMerchantQrDraft
+    }
+
+    @Synchronized
+    fun consumeMerchantQrDraft(timestampMillis: Long): WeChatPaymentDraft? {
+        pruneExpired(timestampMillis)
+        val draft = activeMerchantQrDraft ?: return null
+        activeMerchantQrDraft = null
+        return draft
+    }
+
+    @Synchronized
     fun consumeTransferDraft(peerName: String, amountCents: Long, timestampMillis: Long): WeChatPaymentDraft? {
         pruneExpired(timestampMillis)
         val draft = activeTransferDraft ?: return null
@@ -322,6 +348,7 @@ class WeChatPaymentDraftTracker {
     fun reset() {
         activeRedPacketDraft = null
         activeTransferDraft = null
+        activeMerchantQrDraft = null
         latestPaymentMethod = null
     }
 
@@ -331,6 +358,9 @@ class WeChatPaymentDraftTracker {
         }
         activeTransferDraft?.let {
             if (now - it.armedAtMillis > DRAFT_TTL_MS) activeTransferDraft = null
+        }
+        activeMerchantQrDraft?.let {
+            if (now - it.armedAtMillis > DRAFT_TTL_MS) activeMerchantQrDraft = null
         }
         latestPaymentMethod?.let {
             if (now - it.updatedAtMillis > METHOD_TTL_MS) latestPaymentMethod = null

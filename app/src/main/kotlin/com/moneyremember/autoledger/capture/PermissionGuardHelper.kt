@@ -214,6 +214,26 @@ object PermissionGuardHelper {
     }
 
     /**
+     * Ported from dsh-Go's VendorSettings (Switch.POPUP):
+     * Opens Xiaomi / HyperOS per-app "其他权限" (后台弹出界面 / 锁屏显示 / 悬浮窗) directly.
+     */
+    fun openXiaomiOtherPermissionsSettings(context: Context) {
+        val candidates = listOf(
+            ComponentName("com.miui.securitycenter", "com.miui.permcenter.permissions.PermissionsEditorActivity"),
+            ComponentName("com.miui.securitycenter", "com.miui.permcenter.permissions.AppPermissionsEditorActivity")
+        )
+        for (cn in candidates) {
+            val intent = Intent().apply {
+                component = cn
+                putExtra("extra_pkgname", context.packageName)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (runCatching { context.startActivity(intent) }.isSuccess) return
+        }
+        openAppDetailsSettings(context)
+    }
+
+    /**
      * Opens Xiaomi / HyperOS SecurityCenter ("手机管家") so the user can configure
      * 「设置 → 加速优化 → 锁定任务」 and 「锁屏后清理内存 → 从不」.
      */

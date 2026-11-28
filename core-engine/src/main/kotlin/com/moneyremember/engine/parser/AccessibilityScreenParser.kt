@@ -69,7 +69,10 @@ object AccessibilityScreenParser {
     private val cnDateTimeRegex = Regex("""(\d{4})年(\d{1,2})月(\d{1,2})日\s*(\d{1,2}):(\d{2})(?::(\d{2}))?""")
     private val isoDateTimeRegex = Regex("""(\d{4})[-/](\d{1,2})[-/](\d{1,2})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?""")
     private val monthDayDateRegex = Regex("""(\d{1,2})月(\d{1,2})日\s+(\d{1,2}):(\d{2})""")
-    private val ocrDecimalWithORegex = Regex("""^([+-]?[¥￥*＊×XxVvYy〒羊半平]?\s*)([\d,Oo]+\.[\dOo]{1,2})(\s*元?)$""")
+    private val ocrDecimalWithORegex = Regex("""^([+-]?[¥￥*＊×XxVvYy〒羊半平§£€千于干手丰夫天开并十±·${'$'}]?\s*)([\d,Oo]+\.[\dOo]{1,2})(\s*元?)$""")
+    private val ocrCommaDecimalRegex = Regex("""^([+-]?[¥￥*＊×XxVvYy〒羊半平§£€千于干手丰夫天开并十±·${'$'}]?\s*)(\d{1,5}),(\d{2})(\s*元?)$""")
+    private val ocrSpacedDecimalRegex = Regex("""^([+-]?[¥￥*＊×XxVvYy〒羊半平§£€千于干手丰夫天开并十±·${'$'}]?\s*)(\d{1,5})\s*\.\s*(\d{1,2})(\s*元?)$""")
+    private val ocrCurrencyPrefixCharRegex = Regex("""^([+-]?)[*＊×XxVvYy〒羊半平§£€千于干手丰夫天开并十±·${'$'}]\s*(\d[\d,]*\.\d{1,2})(\s*元?)$""")
     private val groupRedPacketTotalRegex = Regex("""共\s*[¥￥]?\d""")
 
     fun isPrePaymentBlockerScreen(screenTexts: List<String>): Boolean {
@@ -240,6 +243,13 @@ object AccessibilityScreenParser {
                 s = "${m.groupValues[1]}${num.replace('O', '0').replace('o', '0')}${m.groupValues[3]}"
             }
         }
+        // Fix OCR comma-for-decimal ("¥12,50" -> "¥12.50") and spaced decimal ("¥12 .50" -> "¥12.50")
+        ocrCommaDecimalRegex.matchEntire(s)?.let { m ->
+            s = "${m.groupValues[1]}${m.groupValues[2]}.${m.groupValues[3]}${m.groupValues[4]}"
+        }
+        ocrSpacedDecimalRegex.matchEntire(s)?.let { m ->
+            s = "${m.groupValues[1]}${m.groupValues[2]}.${m.groupValues[3]}${m.groupValues[4]}"
+        }
         return s.trim()
     }
 
@@ -251,10 +261,11 @@ object AccessibilityScreenParser {
             val next = tokens.getOrNull(i + 1)?.trim()
             if ((current == "￥" || current == "¥" || current == "Y" || current == "y" ||
                     current == "*" || current == "＊" || current == "×" || current == "羊" ||
+                    current == "〒" || current == "§" || current == "£" || current == "$" ||
                     current == "-￥" || current == "+￥" || current == "-¥" || current == "+¥") &&
                 next != null && next.matches(Regex("""^\d[\d,]*(?:\.\d{1,2})?$"""))
             ) {
-                val prefix = if (current in setOf("Y", "y", "*", "＊", "×", "羊")) "¥" else current
+                val prefix = if (current in setOf("Y", "y", "*", "＊", "×", "羊", "〒", "§", "£", "$")) "¥" else current
                 result.add("$prefix$next")
                 i += 2
             } else if (current.matches(Regex("""^[+-]?\d[\d,]*(?:\.\d{1,2})?$""")) && next == "元") {
@@ -270,12 +281,30 @@ object AccessibilityScreenParser {
 
     private fun normalizeOcrCurrencyToken(raw: String): String {
         val cleaned = raw.trim()
-        // ML Kit Chinese OCR frequently misreads WeChat's custom bold "￥" glyph as "*", "＊", "×", "Y", "V", "X", "羊", "〒", "半", "平"
-        val ocrPrefixMatch = Regex("""^([+-]?)[*＊×XxVvYy〒羊半平]\s*(\d[\d,]*\.\d{1,2})(\s*元?)$""").matchEntire(cleaned)
+        // ML Kit Chinese OCR frequently misreads WeChat's custom bold "￥" glyph as "*", "＊", "×", "Y", "V", "X", "羊", "〒", "半", "平", etc.
+        val ocrPrefixMatch = ocrCurrencyPrefixCharRegex.matchEntire(cleaned)
         if (ocrPrefixMatch != null) {
             return "${ocrPrefixMatch.groupValues[1]}¥${ocrPrefixMatch.groupValues[2]}${ocrPrefixMatch.groupValues[3]}"
         }
         return cleaned
+    }
+
+    /** Returns true when normalized OCR lines contain a clean explicit currency-prefixed decimal amount (e.g. "¥18.50" or "18.50元"). */
+    fun hasExplicitCurrencyAmountToken(screenTexts: List<String>): Boolean {
+        val normalized = mergeSplitCurrencyTokens(
+            screenTexts
+                .flatMap { it.replace('\u00A0', ' ').split('\n') }
+                .map { normalizeOcrTextNoise(it) }
+                .filter { it.isNotEmpty() }
+        )
+        return normalized.any { token ->
+            if (isNonPaymentAmountContext(token)) return@any false
+            val hasMarker = token.startsWith("¥") || token.startsWith("￥") ||
+                token.startsWith("-¥") || token.startsWith("+¥") ||
+                token.startsWith("-￥") || token.startsWith("+￥") ||
+                token.endsWith("元")
+            hasMarker && AmountExtractor.extractStandaloneAmountCents(token) != null
+        }
     }
 
     private fun isNamedOtherAccepted(token: String): Boolean {

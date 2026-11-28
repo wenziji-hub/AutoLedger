@@ -76,7 +76,9 @@ internal class SilentBackgroundAudio {
                 .setTransferMode(AudioTrack.MODE_STATIC)
                 .build()
             candidate = built
-            built.setVolume(0f)
+            // Match dsh-Go's SilentBackgroundAudio exactly: keep default gain (1.0f) while writing
+            // pure zero PCM samples so HyperOS AudioService / SmartPower does NOT ignore it as a
+            // muted 0-volume track during SwipeUpClean, while remaining 100% digitally silent.
             check(built.write(ShortArray(sampleRate), 0, sampleRate) == sampleRate)
             check(built.setLoopPoints(0, sampleRate, -1) == AudioTrack.SUCCESS)
             built.play()

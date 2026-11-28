@@ -95,6 +95,9 @@ class CaptureGuardService : Service() {
         // Always satisfy startForeground immediately with safe SPECIAL_USE base type first,
         // then dynamically promote to SPECIAL_USE|LOCATION only when explicitly enabled & permitted.
         promoteForegroundOnMain(withLocation = locationForegroundActive)
+        // Match dsh-Go's DshService & CompanionAlwaysOnService: hold PARTIAL_WAKE_LOCK while
+        // the foreground guard service is running so HyperOS does not freeze binder IPC on sleep.
+        acquireWakeLock()
 
         when (intent?.action) {
             ACTION_REFRESH_PROTECTION -> {
@@ -107,19 +110,6 @@ class CaptureGuardService : Service() {
             }
         }
         return START_STICKY
-    }
-
-    override fun onTaskRemoved(rootIntent: Intent?) {
-        super.onTaskRemoved(rootIntent)
-        // Re-affirm watchdog & gentle rebind (NEVER toggle PackageManager component state here,
-        // because ACTION_PACKAGE_CHANGED can cause HyperOS AccessibilityManagerService to drop our service!)
-        GuardWatchdogJobService.schedule(applicationContext)
-        PaymentNotificationListenerService.ensureBoundOrRevive(applicationContext, forceToggle = false)
-        // Only schedule fallback resurrection alarm if neither enhanced keep-alive mechanism is active,
-        // avoiding unnecessary background alarm wakeups while still recovering when needed.
-        if (!silentAudio.isPlaying && !approxLocation.isRegistered) {
-            scheduleResurrection(applicationContext, delayMs = 2000L, requestCode = 4001)
-        }
     }
 
     override fun onDestroy() {
@@ -204,12 +194,8 @@ class CaptureGuardService : Service() {
             locationGuardFailed = false
         }
 
-        // 3. Lightweight PARTIAL_WAKE_LOCK while either enhanced protection is active
-        if (silentAudio.isPlaying || approxLocation.isRegistered) {
-            acquireWakeLock()
-        } else {
-            releaseWakeLock()
-        }
+        // 3. Keep PARTIAL_WAKE_LOCK held while foreground guard is running (matching dsh-Go DshService)
+        acquireWakeLock()
 
         publishProtectionStatus()
         postGuardNotificationNow()

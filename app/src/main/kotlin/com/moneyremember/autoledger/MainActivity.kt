@@ -5,6 +5,7 @@ import android.app.ActivityManager
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -68,10 +69,20 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
+        // Match dsh-Go MainActivity.popSystemNavigator(): pressing Back moves the task to background
+        // instead of finishing the root Activity.
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                moveTaskToBack(true)
+            }
+        })
+
         lifecycleScope.launch {
             (application as AutoLedgerApp).settingsStore.settingsFlow.collect { s ->
-                cachedExcludeFromRecents = s.excludeFromRecents
-                applyExcludeFromRecents(s.excludeFromRecents)
+                if (cachedExcludeFromRecents != s.excludeFromRecents || s.excludeFromRecents) {
+                    cachedExcludeFromRecents = s.excludeFromRecents
+                    applyExcludeFromRecents(s.excludeFromRecents)
+                }
             }
         }
 
@@ -89,8 +100,10 @@ class MainActivity : ComponentActivity() {
         PaymentNotificationListenerService.ensureBoundOrRevive(this, forceToggle = false)
         lifecycleScope.launch {
             val s = (application as AutoLedgerApp).settingsStore.current()
-            cachedExcludeFromRecents = s.excludeFromRecents
-            applyExcludeFromRecents(s.excludeFromRecents)
+            if (cachedExcludeFromRecents != s.excludeFromRecents || s.excludeFromRecents) {
+                cachedExcludeFromRecents = s.excludeFromRecents
+                applyExcludeFromRecents(s.excludeFromRecents)
+            }
             if (s.autoCaptureEnabled && s.foregroundGuardEnabled) {
                 CaptureGuardService.start(this@MainActivity)
             }
@@ -103,12 +116,16 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
-        applyExcludeFromRecents(cachedExcludeFromRecents)
+        if (cachedExcludeFromRecents) {
+            applyExcludeFromRecents(true)
+        }
         super.onPause()
     }
 
     override fun onStop() {
-        applyExcludeFromRecents(cachedExcludeFromRecents)
+        if (cachedExcludeFromRecents) {
+            applyExcludeFromRecents(true)
+        }
         super.onStop()
     }
 

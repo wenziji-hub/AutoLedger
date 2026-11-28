@@ -356,12 +356,24 @@ fun GuardCenterScreen(
                             Text("② 设省电无限制", fontSize = 12.sp)
                         }
                     }
-                    OutlinedButton(
-                        onClick = { PermissionGuardHelper.openXiaomiSecurityCenterSettings(context) },
+                    Row(
                         modifier = Modifier.fillMaxWidth(),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Text("③ 打开手机管家（设置 → 加速优化 → 锁定任务 + 锁屏清理改从不）", fontSize = 12.sp)
+                        OutlinedButton(
+                            onClick = { PermissionGuardHelper.openXiaomiSecurityCenterSettings(context) },
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp)
+                        ) {
+                            Text("③ 手机管家加锁", fontSize = 12.sp)
+                        }
+                        OutlinedButton(
+                            onClick = { PermissionGuardHelper.openXiaomiOtherPermissionsSettings(context) },
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp)
+                        ) {
+                            Text("④ 后台弹出权限", fontSize = 12.sp)
+                        }
                     }
                 }
             }

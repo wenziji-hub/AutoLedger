@@ -21,11 +21,15 @@ import com.moneyremember.engine.parser.ChatBubbleSide
 import com.moneyremember.engine.parser.ChatRedPacketBubble
 import com.moneyremember.engine.parser.ChatRoomTransferSnapshot
 import com.moneyremember.engine.parser.ChatTransferBubble
+import com.moneyremember.engine.parser.OcrReadingOrderSorter
+import com.moneyremember.engine.parser.OcrValidationOutcome
+import com.moneyremember.engine.parser.PositionedOcrLine
 import com.moneyremember.engine.parser.RedPacketBubbleStatus
 import com.moneyremember.engine.parser.TransferBubbleStatus
 import com.moneyremember.engine.parser.WeChatBalanceParser
 import com.moneyremember.engine.parser.WeChatChatTransferTracker
 import com.moneyremember.engine.parser.WeChatNotificationParser
+import com.moneyremember.engine.parser.WeChatOcrGuard
 import com.moneyremember.engine.parser.WeChatPayServiceCardTracker
 import com.moneyremember.engine.parser.WeChatPayServiceSnapshot
 import com.moneyremember.engine.parser.WeChatPaymentDraftTracker
@@ -60,6 +64,7 @@ class CaptureCoordinator(
     private val weChatChatTracker = WeChatChatTransferTracker()
     private val weChatPayServiceTracker = WeChatPayServiceCardTracker()
     private val paymentDraftTracker = WeChatPaymentDraftTracker()
+    private val weChatOcrGuard = WeChatOcrGuard()
 
     @Volatile
     private var cachedAutoCaptureEnabled: Boolean = true
@@ -182,6 +187,11 @@ class CaptureCoordinator(
 
     fun onWeChatReturnedToHomeTabs() {
         weChatChatTracker.onReturnedToHomeTabs()
+        weChatOcrGuard.resetWindow()
+    }
+
+    fun onWeChatWindowChanged() {
+        weChatOcrGuard.resetWindow()
     }
 
     fun onWeChatRedPacketSubmitClicked() {
@@ -373,7 +383,7 @@ class CaptureCoordinator(
      */
     fun onKindaOcrTextsCaptured(
         activityClass: String,
-        ocrLines: List<String>,
+        positionedLines: List<PositionedOcrLine>,
         activeChatPeer: String,
         timestampMillis: Long,
         onCaptured: () -> Unit = {}
@@ -381,12 +391,17 @@ class CaptureCoordinator(
         scope.launch {
             val settings = settingsStore.current()
             if (!settings.autoCaptureEnabled || !settings.kindaFallbackOcrEnabled) return@launch
-            if (ocrLines.size < 2) return@launch
+            if (positionedLines.size < 2) return@launch
 
-            // 1. Observe pre-payment password/confirm sheets (extracts 零钱 vs 银行卡 without inserting a transaction!)
+            val fullOcrLines = positionedLines.map { it.text }
+            // Strip bottom promo/ad banners (`支付有礼 / 立减金 / 满减券`) on payment-success screens
+            // while keeping full lines for password-sheet blockers, RemittanceDetailUI & wallet views!
+            val ocrLines = OcrReadingOrderSorter.filterTopPaymentZone(positionedLines, activityClass)
+
+            // 1. Observe pre-payment password/confirm sheets (uses full lines so bottom sheet is always detected!)
             paymentDraftTracker.observeScreen(
                 activityClass = activityClass,
-                rawTexts = ocrLines,
+                rawTexts = fullOcrLines,
                 activeChatPeer = activeChatPeer,
                 timestampMillis = timestampMillis
             )
@@ -435,8 +450,34 @@ class CaptureCoordinator(
                 return@launch
             }
 
+            // 5. Anti-misrecognition gate: lock to native draft ground truth OR require 2-frame consensus on risky OCR amounts
+            val validated = when (
+                val outcome = weChatOcrGuard.validate(
+                    activityClass = activityClass,
+                    parsed = rawParsed,
+                    ocrLines = ocrLines,
+                    draftTracker = paymentDraftTracker,
+                    activeChatPeer = activeChatPeer,
+                    timestampMillis = timestampMillis
+                )
+            ) {
+                is OcrValidationOutcome.Accepted -> outcome.transaction
+                is OcrValidationOutcome.PendingSecondFrame -> {
+                    if (settings.debugVerboseCaptureLog) {
+                        val clsShort = activityClass.substringAfterLast('.').ifBlank { activityClass }
+                        repository.logSkippedCapture(
+                            source = CaptureSource.OCR,
+                            packageOrSender = clsShort,
+                            rawText = ocrLines.take(16).joinToString(" | "),
+                            reason = outcome.reason
+                        )
+                    }
+                    return@launch
+                }
+            }
+
             onCaptured()
-            val parsed = enrichWeChatPaymentResult(rawParsed, ocrLines, activeChatPeer, timestampMillis, customRules)
+            val parsed = enrichWeChatPaymentResult(validated, ocrLines, activeChatPeer, timestampMillis, customRules)
             if (shouldSuppressAlreadyRecordedRemittanceDetail(activityClass, parsed, ocrLines, timestampMillis)) {
                 return@launch
             }

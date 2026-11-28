@@ -109,7 +109,8 @@ object WeChatNotificationParser {
             title.contains("服务通知") ||
             title.contains("收款助手") ||
             title.contains("收款商业版") ||
-            title == "应用内通知"
+            title == "应用内通知" ||
+            title == "无障碍播报"
         val hasOfficialPrefix = strippedLine.startsWith("微信支付") ||
             strippedLine.startsWith("微信收款") ||
             strippedLine.startsWith("收款助手") ||

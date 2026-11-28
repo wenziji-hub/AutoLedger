@@ -11,6 +11,7 @@ import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 import com.moneyremember.engine.parser.OcrReadingOrderSorter
 import com.moneyremember.engine.parser.OcrTextBox
+import com.moneyremember.engine.parser.PositionedOcrLine
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -45,7 +46,7 @@ class WeChatKindaOcrHelper {
     fun captureAndRecognizeCropped(
         service: AccessibilityService,
         shouldContinueAfterShutter: () -> Boolean = { true },
-        onResult: (List<String>) -> Unit,
+        onResult: (List<PositionedOcrLine>) -> Unit,
         onSkippedOrFailed: (String) -> Unit = {}
     ) {
         if (closed.get()) {
@@ -127,7 +128,7 @@ class WeChatKindaOcrHelper {
                                                     bottom = rect?.bottom ?: ((rect?.top ?: 0) + 32)
                                                 )
                                             }
-                                        val sortedLines = OcrReadingOrderSorter.sortToLines(boxes)
+                                        val sortedLines = OcrReadingOrderSorter.sortToPositionedLines(boxes, finalBitmap.height)
                                         onResult(sortedLines)
                                     } finally {
                                         runCatching { finalBitmap.recycle() }

@@ -135,6 +135,7 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
                 lastWindowCapturedAtMillis = 0L
                 lastTransferAcceptPendingAtMillis = 0L
                 cancelPendingOcr()
+                AutoLedgerApp.instance.captureCoordinator.onWeChatWindowChanged()
             }
             currentActivityPackage = pkg
             currentActivityClass = rawClass
@@ -159,14 +160,24 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
             rawClass
         }
 
-        // 1. Immediate capture of in-app Toast / notification banners
-        if (event.eventType == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED) {
-            val eventTexts = event.text?.mapNotNull { it?.toString()?.trim() }?.filter { it.isNotEmpty() }.orEmpty()
+        // 1. Immediate capture of in-app Toast / notification banners & screen-reader spoken announcements (TYPE_ANNOUNCEMENT)
+        if (event.eventType == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED ||
+            event.eventType == AccessibilityEvent.TYPE_ANNOUNCEMENT
+        ) {
+            val eventTexts = buildList {
+                event.text?.forEach { t ->
+                    val s = t?.toString()?.trim()
+                    if (!s.isNullOrEmpty()) add(s)
+                }
+                val desc = event.contentDescription?.toString()?.trim()
+                if (!desc.isNullOrEmpty() && desc !in this) add(desc)
+            }
             if (eventTexts.isNotEmpty()) {
+                val isAnnouncement = event.eventType == AccessibilityEvent.TYPE_ANNOUNCEMENT
                 AutoLedgerApp.instance.captureCoordinator.onNotificationReceived(
                     RawNotificationEvent(
                         packageName = pkg,
-                        title = "应用内通知",
+                        title = if (isAnnouncement) "无障碍播报" else "应用内通知",
                         content = eventTexts.joinToString(" "),
                         timestampMillis = now
                     )
@@ -266,7 +277,7 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
                         mainHandler.postDelayed({ scanVisibleWindows(pkg, effectiveClass, null) }, 700L)
                         mainHandler.postDelayed({ scanVisibleWindows(pkg, effectiveClass, null) }, 1400L)
                         mainHandler.postDelayed({ requestSurgicalKindaOcr(effectiveClass) }, 550L)
-                        mainHandler.postDelayed({ requestSurgicalKindaOcr(effectiveClass) }, 1800L)
+                        mainHandler.postDelayed({ requestSurgicalKindaOcr(effectiveClass) }, 1350L)
                     }
                     isWeChatAsyncPayOrWalletActivity(effectiveClass) -> {
                         mainHandler.postDelayed({ scanVisibleWindows(pkg, effectiveClass, null) }, 220L)
@@ -550,13 +561,13 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
                     currentActivityClass == expectedActivityClass &&
                     !app.floatingOverlay.isShowing
             },
-            onResult = { lines ->
+            onResult = { positionedLines ->
                 // Once screenshot was taken on the whitelisted Kinda Activity, deliver recognized lines even if
                 // user already tapped "完成" during ML Kit inference (~300-400ms)!
-                if (lines.size >= 2) {
+                if (positionedLines.size >= 2) {
                     coordinator.onKindaOcrTextsCaptured(
                         activityClass = expectedActivityClass,
-                        ocrLines = lines,
+                        positionedLines = positionedLines,
                         activeChatPeer = activePeerIfFresh,
                         timestampMillis = System.currentTimeMillis(),
                         onCaptured = {
@@ -596,7 +607,8 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
                     currentActivityClass == expectedActivityClass &&
                     !app.floatingOverlay.isShowing
             },
-            onResult = { lines ->
+            onResult = { positionedLines ->
+                val lines = positionedLines.map { it.text }
                 if (lines.size >= 2) {
                     coordinator.onWeChatDraftScreenObserved(
                         activityClass = expectedActivityClass,
@@ -787,6 +799,7 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
 
     private fun isKindaOcrWhitelistedActivity(className: String): Boolean {
         val simple = className.substringAfterLast('.').lowercase()
+        // NOTE: LuckyMoneyDetailUI* are native Android views handled 100% by pure Accessibility (zero OCR!).
         return simple == "uipagefragmentactivity" ||
             simple == "walletorderinfonewui" ||
             simple == "walletorderinfoui" ||
@@ -794,11 +807,7 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
             simple == "remittanceresultnewui" ||
             simple == "remittanceresultui" ||
             simple == "remittancebusiresultui" ||
-            simple == "remittancef2fresultui" ||
-            simple == "luckymoneydetailui" ||
-            simple == "luckymoneybeforedetailui" ||
-            simple == "luckymoneydetailnewui" ||
-            simple == "luckymoneynothookreceiveui"
+            simple == "remittancef2fresultui"
     }
 
     private fun isWeChatAsyncPayOrWalletActivity(className: String): Boolean {
@@ -906,7 +915,7 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
     }
 
     companion object {
-        private const val OCR_MIN_INTERVAL_MS = 1_100L
+        private const val OCR_MIN_INTERVAL_MS = 650L
         private const val WINDOW_CAPTURED_COOLDOWN_MS = 4_000L
 
         private val _isConnected = MutableStateFlow(false)
