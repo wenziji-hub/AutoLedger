@@ -5,6 +5,7 @@ import android.os.Process
 import androidx.annotation.Keep
 import java.io.BufferedReader
 import java.io.InputStreamReader
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.system.exitProcess
 
@@ -174,13 +175,39 @@ class ShizukuGuardUserService : IShizukuGuardService.Stub {
         return true
     }
 
-    private fun execShell(cmd: String): Pair<Int, String> {
+    private fun execShell(cmd: String, timeoutSec: Long = 5L): Pair<Int, String> {
+        var proc: java.lang.Process? = null
         return try {
-            val proc = Runtime.getRuntime().exec(arrayOf("sh", "-c", cmd))
-            val out = BufferedReader(InputStreamReader(proc.inputStream)).use { it.readText() }
-            val exitCode = proc.waitFor()
-            Pair(exitCode, out.trim())
+            proc = ProcessBuilder("sh", "-c", cmd)
+                .redirectErrorStream(true)
+                .start()
+            val outBuilder = StringBuilder()
+            val readerThread = Thread {
+                runCatching {
+                    BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
+                        val buf = CharArray(1024)
+                        var n: Int
+                        while (reader.read(buf).also { n = it } >= 0) {
+                            if (outBuilder.length < 4096) {
+                                outBuilder.append(buf, 0, n)
+                            }
+                        }
+                    }
+                }
+            }.apply {
+                isDaemon = true
+                start()
+            }
+            val finished = proc.waitFor(timeoutSec, TimeUnit.SECONDS)
+            if (!finished) {
+                runCatching { proc.destroyForcibly() }
+                readerThread.join(300L)
+                return Pair(-2, "timeout_${timeoutSec}s")
+            }
+            readerThread.join(500L)
+            Pair(proc.exitValue(), outBuilder.toString().trim())
         } catch (e: Throwable) {
+            runCatching { proc?.destroyForcibly() }
             Pair(-1, e.message.orEmpty())
         }
     }

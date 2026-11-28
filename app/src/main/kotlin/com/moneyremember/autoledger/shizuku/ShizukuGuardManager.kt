@@ -7,7 +7,9 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import androidx.core.content.ContextCompat
 import com.moneyremember.autoledger.BuildConfig
 import com.moneyremember.autoledger.capture.AutoLedgerAccessibilityService
@@ -20,6 +22,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import rikka.shizuku.Shizuku
 
@@ -43,8 +47,14 @@ object ShizukuGuardManager {
     private const val SHIZUKU_PACKAGE = "moe.shizuku.privileged.api"
     private const val SHIZUKU_PERMISSION_REQUEST_CODE = 7408
     private const val SHIZUKU_DOWNLOAD_URL = "https://github.com/RikkaApps/Shizuku/releases/latest"
+    private const val BIND_TIMEOUT_MS = 12_000L
+    private const val IPC_APPLY_TIMEOUT_MS = 18_000L
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val bindMutex = Mutex()
+    private val operationMutex = Mutex()
+    private val pendingBindLock = Any()
 
     @Volatile
     private var initialized = false
@@ -54,6 +64,9 @@ object ShizukuGuardManager {
 
     @Volatile
     private var boundService: IShizukuGuardService? = null
+
+    @Volatile
+    private var activeConnection: ServiceConnection? = null
 
     @Volatile
     private var pendingBindDeferred: CompletableDeferred<IShizukuGuardService?>? = null
@@ -67,6 +80,10 @@ object ShizukuGuardManager {
 
     private val binderDeadListener = Shizuku.OnBinderDeadListener {
         boundService = null
+        synchronized(pendingBindLock) {
+            pendingBindDeferred?.complete(null)
+            pendingBindDeferred = null
+        }
         appContext?.let { refreshState(it) }
     }
 
@@ -78,36 +95,12 @@ object ShizukuGuardManager {
                 scope.launch {
                     applySuperKeepAliveAndStartDaemon(ctx, enableDaemon = true)
                 }
-            }
-        }
-    }
-
-    private val userServiceConnection = object : ServiceConnection {
-        override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
-            val iface = if (service != null && service.pingBinder()) {
-                IShizukuGuardService.Stub.asInterface(service)
             } else {
-                null
+                _state.value = _state.value.copy(
+                    isBusy = false,
+                    statusDetail = "未授予 Shizuku 权限，可重新点击按钮授权"
+                )
             }
-            boundService = iface
-            pendingBindDeferred?.complete(iface)
-            pendingBindDeferred = null
-            appContext?.let { ctx ->
-                scope.launch {
-                    val running = runCatching { iface?.isDaemonWatchdogRunning == true }.getOrDefault(false)
-                    _state.value = _state.value.copy(
-                        daemonWatchdogRunning = running,
-                        writeSecureSettingsGranted = isWriteSecureSettingsGranted(ctx)
-                    )
-                }
-            }
-        }
-
-        override fun onServiceDisconnected(name: ComponentName?) {
-            boundService = null
-            pendingBindDeferred?.complete(null)
-            pendingBindDeferred = null
-            _state.value = _state.value.copy(daemonWatchdogRunning = false)
         }
     }
 
@@ -147,29 +140,30 @@ object ShizukuGuardManager {
             else -> ShizukuAvailability.PERMISSION_REQUIRED
         }
 
-        val currentDaemon = runCatching { boundService?.isDaemonWatchdogRunning == true }.getOrDefault(_state.value.daemonWatchdogRunning)
+        val currentDaemon = if (availability == ShizukuAvailability.READY) {
+            runCatching {
+                boundService?.takeIf { it.asBinder().pingBinder() }?.isDaemonWatchdogRunning == true
+            }.getOrDefault(_state.value.daemonWatchdogRunning)
+        } else {
+            false
+        }
+
         _state.value = _state.value.copy(
             availability = availability,
             writeSecureSettingsGranted = writeSecure,
-            daemonWatchdogRunning = if (availability == ShizukuAvailability.READY) currentDaemon else false
+            daemonWatchdogRunning = currentDaemon
         )
-
-        // Probe existing daemon state if Shizuku is already READY
-        if (availability == ShizukuAvailability.READY && boundService == null) {
-            scope.launch {
-                val svc = ensureUserServiceBound(ctx)
-                if (svc != null) {
-                    val running = runCatching { svc.isDaemonWatchdogRunning }.getOrDefault(false)
-                    _state.value = _state.value.copy(daemonWatchdogRunning = running)
-                }
-            }
-        }
     }
 
     fun requestShizukuPermission(): Boolean {
         return runCatching {
             if (!Shizuku.pingBinder() || Shizuku.isPreV11()) return false
-            if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) return true
+            if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
+                appContext?.let { ctx ->
+                    scope.launch { applySuperKeepAliveAndStartDaemon(ctx, enableDaemon = true) }
+                }
+                return true
+            }
             Shizuku.requestPermission(SHIZUKU_PERMISSION_REQUEST_CODE)
             true
         }.getOrDefault(false)
@@ -180,27 +174,58 @@ object ShizukuGuardManager {
         enableDaemon: Boolean = true
     ): Result<String> {
         val ctx = context.applicationContext
-        refreshState(ctx)
-        if (_state.value.availability != ShizukuAvailability.READY) {
-            return Result.failure(IllegalStateException("Shizuku 未运行或尚未授权"))
+        if (!operationMutex.tryLock()) {
+            return Result.failure(IllegalStateException("正在执行 Shizuku 注入，请稍候..."))
         }
 
-        _state.value = _state.value.copy(isBusy = true, statusDetail = "正在通过 Shizuku 注入系统级保活白名单...")
-        return try {
+        try {
+            refreshState(ctx)
+            if (_state.value.availability != ShizukuAvailability.READY) {
+                val msg = "Shizuku 未运行或尚未授权，请先确认 Shizuku 处于运行中"
+                _state.value = _state.value.copy(isBusy = false, statusDetail = msg)
+                return Result.failure(IllegalStateException(msg))
+            }
+
+            _state.value = _state.value.copy(
+                isBusy = true,
+                statusDetail = "步骤 1/3：正在连接 Shizuku 守护服务（超时 12 秒）..."
+            )
+
             val svc = ensureUserServiceBound(ctx)
-                ?: return Result.failure(IllegalStateException("无法连接 Shizuku 守护服务，请确认 Shizuku 正在运行"))
+            if (svc == null) {
+                val msg = "连接 Shizuku 守护服务超时（12 秒）。请打开 Shizuku 确认服务运行中、重启一次 Shizuku 后重试。"
+                _state.value = _state.value.copy(
+                    isBusy = false,
+                    daemonWatchdogRunning = false,
+                    writeSecureSettingsGranted = isWriteSecureSettingsGranted(ctx),
+                    statusDetail = msg
+                )
+                return Result.failure(IllegalStateException(msg))
+            }
+
+            _state.value = _state.value.copy(
+                isBusy = true,
+                statusDetail = "步骤 2/3：正在授予永久无障碍自愈权限与系统白名单..."
+            )
 
             val pkg = ctx.packageName
             val a11yComp = "$pkg/${AutoLedgerAccessibilityService::class.java.name}"
             val notifComp = "$pkg/${PaymentNotificationListenerService::class.java.name}"
             val guardComp = "$pkg/${CaptureGuardService::class.java.name}"
 
-            val applyResult = svc.applyKeepAliveAndGrantPermissions(pkg, a11yComp, notifComp)
-            val daemonOk = if (enableDaemon) {
-                svc.startDaemonWatchdog(pkg, a11yComp, notifComp, guardComp, 15)
-            } else {
-                svc.stopDaemonWatchdog()
-                false
+            val (applyResult, daemonOk) = runBlockingWithHardTimeout(IPC_APPLY_TIMEOUT_MS) {
+                val applied = svc.applyKeepAliveAndGrantPermissions(pkg, a11yComp, notifComp)
+                _state.value = _state.value.copy(
+                    isBusy = true,
+                    statusDetail = "步骤 3/3：正在启动 15 秒独立看门狗..."
+                )
+                val daemon = if (enableDaemon) {
+                    svc.startDaemonWatchdog(pkg, a11yComp, notifComp, guardComp, 15)
+                } else {
+                    svc.stopDaemonWatchdog()
+                    false
+                }
+                Pair(applied, daemon)
             }
 
             // Immediately rebind NotificationListener in-process as well
@@ -219,23 +244,48 @@ object ShizukuGuardManager {
                 daemonWatchdogRunning = daemonOk,
                 statusDetail = summary
             )
-            Result.success("$summary ($applyResult)")
+            return Result.success("$summary ($applyResult)")
         } catch (t: Throwable) {
-            val errMsg = "Shizuku 执行失败：${t.message ?: t.javaClass.simpleName}"
-            _state.value = _state.value.copy(isBusy = false, statusDetail = errMsg)
-            Result.failure(t)
+            val isTimeout = t is kotlinx.coroutines.TimeoutCancellationException
+            val errMsg = if (isTimeout) {
+                "Shizuku 权限注入超时（18 秒），已自动取消。请确认 Shizuku 正在运行后重试。"
+            } else {
+                "Shizuku 执行失败：${t.message ?: t.javaClass.simpleName}"
+            }
+            _state.value = _state.value.copy(
+                isBusy = false,
+                writeSecureSettingsGranted = isWriteSecureSettingsGranted(ctx),
+                statusDetail = errMsg
+            )
+            return Result.failure(t)
+        } finally {
+            // Hard guarantee: UI spinner can NEVER stay stuck busy on any exit path
+            if (_state.value.isBusy) {
+                _state.value = _state.value.copy(isBusy = false)
+            }
+            operationMutex.unlock()
         }
     }
 
     suspend fun stopDaemonWatchdog(context: Context): Boolean {
         val ctx = context.applicationContext
         return runCatching {
-            boundService?.stopDaemonWatchdog()
-            runCatching { Shizuku.unbindUserService(buildUserServiceArgs(ctx), userServiceConnection, true) }
+            withTimeoutOrNull(3_000L) {
+                boundService?.stopDaemonWatchdog()
+            }
+            val conn = activeConnection
+            activeConnection = null
             boundService = null
+            if (conn != null) {
+                mainHandler.post {
+                    runCatching { Shizuku.unbindUserService(buildUserServiceArgs(ctx), conn, true) }
+                }
+            }
             _state.value = _state.value.copy(
+                isBusy = false,
                 daemonWatchdogRunning = false,
-                statusDetail = "已停止 Shizuku 独立看门狗守护"
+                writeSecureSettingsGranted = isWriteSecureSettingsGranted(ctx),
+                statusDetail = "已停止 Shizuku 独立看门狗（永久无障碍自愈权限已保留）"
             )
             true
         }.getOrDefault(false)
@@ -259,6 +309,27 @@ object ShizukuGuardManager {
         runCatching { context.startActivity(intent) }
     }
 
+    private suspend fun <T> runBlockingWithHardTimeout(timeoutMs: Long, block: () -> T): T {
+        val deferred = CompletableDeferred<Result<T>>()
+        val worker = Thread {
+            try {
+                deferred.complete(Result.success(block()))
+            } catch (t: Throwable) {
+                deferred.complete(Result.failure(t))
+            }
+        }.apply {
+            name = "AutoLedger-Shizuku-IPC"
+            isDaemon = true
+            start()
+        }
+        return try {
+            withTimeout(timeoutMs) { deferred.await() }.getOrThrow()
+        } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+            runCatching { worker.interrupt() }
+            throw e
+        }
+    }
+
     private fun isShizukuInstalled(context: Context): Boolean {
         return runCatching {
             context.packageManager.getPackageInfo(SHIZUKU_PACKAGE, 0)
@@ -268,6 +339,7 @@ object ShizukuGuardManager {
 
     private fun buildUserServiceArgs(context: Context): Shizuku.UserServiceArgs {
         return Shizuku.UserServiceArgs(ComponentName(context.packageName, ShizukuGuardUserService::class.java.name))
+            .tag("autoledger.guard")
             .daemon(true)
             .processNameSuffix("shizuku_guard")
             .debuggable(BuildConfig.DEBUG)
@@ -275,23 +347,87 @@ object ShizukuGuardManager {
     }
 
     private suspend fun ensureUserServiceBound(context: Context): IShizukuGuardService? {
-        boundService?.let { existing ->
-            if (runCatching { existing.asBinder().pingBinder() }.getOrDefault(false)) {
-                return existing
+        if (!bindMutex.tryLock()) {
+            // Another bind is already in flight: await its deferred with bounded timeout
+            val existingPending = synchronized(pendingBindLock) { pendingBindDeferred }
+            return existingPending?.let { withTimeoutOrNull(BIND_TIMEOUT_MS) { it.await() } }
+        }
+        try {
+            boundService?.let { existing ->
+                if (runCatching { existing.asBinder().pingBinder() }.getOrDefault(false)) {
+                    return existing
+                }
+                boundService = null
             }
-            boundService = null
-        }
 
-        val deferred = CompletableDeferred<IShizukuGuardService?>()
-        pendingBindDeferred = deferred
-        val bindStarted = runCatching {
-            Shizuku.bindUserService(buildUserServiceArgs(context), userServiceConnection)
-            true
-        }.getOrDefault(false)
-        if (!bindStarted) {
-            pendingBindDeferred = null
-            return null
+            val deferred = CompletableDeferred<IShizukuGuardService?>()
+            val args = buildUserServiceArgs(context)
+            val conn = object : ServiceConnection {
+                override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+                    val iface = if (service != null && service.pingBinder()) {
+                        IShizukuGuardService.Stub.asInterface(service)
+                    } else {
+                        null
+                    }
+                    boundService = iface
+                    synchronized(pendingBindLock) {
+                        if (pendingBindDeferred === deferred) {
+                            pendingBindDeferred = null
+                        }
+                    }
+                    deferred.complete(iface)
+                }
+
+                override fun onServiceDisconnected(name: ComponentName?) {
+                    boundService = null
+                    synchronized(pendingBindLock) {
+                        if (pendingBindDeferred === deferred) {
+                            pendingBindDeferred = null
+                        }
+                    }
+                    if (!deferred.isCompleted) {
+                        deferred.complete(null)
+                    }
+                    _state.value = _state.value.copy(daemonWatchdogRunning = false)
+                }
+            }
+
+            synchronized(pendingBindLock) {
+                pendingBindDeferred = deferred
+            }
+            activeConnection = conn
+
+            // Dispatch Shizuku.bindUserService strictly on the Main Looper (matching dsh-Go ShizukuStarter)
+            val posted = mainHandler.post {
+                runCatching {
+                    Shizuku.bindUserService(args, conn)
+                }.onFailure {
+                    synchronized(pendingBindLock) {
+                        if (pendingBindDeferred === deferred) pendingBindDeferred = null
+                    }
+                    deferred.complete(null)
+                }
+            }
+            if (!posted) {
+                synchronized(pendingBindLock) {
+                    if (pendingBindDeferred === deferred) pendingBindDeferred = null
+                }
+                return null
+            }
+
+            val result = withTimeoutOrNull(BIND_TIMEOUT_MS) { deferred.await() }
+            if (result == null) {
+                synchronized(pendingBindLock) {
+                    if (pendingBindDeferred === deferred) pendingBindDeferred = null
+                }
+                // Clean up timed-out bind listener without killing a daemon if one came up late
+                mainHandler.post {
+                    runCatching { Shizuku.unbindUserService(args, conn, false) }
+                }
+            }
+            return result
+        } finally {
+            bindMutex.unlock()
         }
-        return withTimeoutOrNull(4_000L) { deferred.await() }
     }
 }
