@@ -53,6 +53,7 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
     private var lastHashAtMillis: Long = 0L
     private var lastChatScrollAtMillis: Long = 0L
     private var lastOcrExecAtMillis: Long = 0L
+    private var observedDedupResetGeneration: Long = 0L
     @Volatile
     private var lastWindowCapturedAtMillis: Long = 0L
     private var lastTransferAcceptPendingAtMillis: Long = 0L
@@ -282,11 +283,11 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
                         mainHandler.postDelayed({ scanVisibleWindows(pkg, effectiveClass, null) }, 600L)
                     }
                     isKindaOcrWhitelistedActivity(effectiveClass) -> {
-                        mainHandler.postDelayed({ scanVisibleWindows(pkg, effectiveClass, null) }, 200L)
-                        mainHandler.postDelayed({ scanVisibleWindows(pkg, effectiveClass, null) }, 700L)
-                        mainHandler.postDelayed({ scanVisibleWindows(pkg, effectiveClass, null) }, 1400L)
-                        mainHandler.postDelayed({ requestSurgicalKindaOcr(effectiveClass) }, 550L)
-                        mainHandler.postDelayed({ requestSurgicalKindaOcr(effectiveClass) }, 1350L)
+                        mainHandler.postDelayed({ scanVisibleWindows(pkg, effectiveClass, null) }, 180L)
+                        mainHandler.postDelayed({ scanVisibleWindows(pkg, effectiveClass, null) }, 650L)
+                        mainHandler.postDelayed({ scanVisibleWindows(pkg, effectiveClass, null) }, 1350L)
+                        mainHandler.postDelayed({ requestSurgicalKindaOcr(effectiveClass) }, 420L)
+                        mainHandler.postDelayed({ requestSurgicalKindaOcr(effectiveClass) }, 1180L)
                     }
                     isWeChatAsyncPayOrWalletActivity(effectiveClass) -> {
                         mainHandler.postDelayed({ scanVisibleWindows(pkg, effectiveClass, null) }, 220L)
@@ -348,6 +349,7 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
         val roots = collectTargetRoots(packageName, eventSource)
         if (roots.isEmpty()) return
 
+        syncDedupResetIfNeeded()
         val now = System.currentTimeMillis()
         val activePeerIfFresh = if (now - lastActiveChatPeerAtMillis <= 120_000L) lastActiveChatPeer else ""
 
@@ -542,6 +544,7 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
         val coordinator = app.captureCoordinator
         if (!coordinator.isKindaFallbackOcrEnabledFast()) return
 
+        syncDedupResetIfNeeded()
         val now = System.currentTimeMillis()
         // If Accessibility or OCR already captured this Kinda window, skip redundant screenshots!
         if (now - lastWindowCapturedAtMillis <= WINDOW_CAPTURED_COOLDOWN_MS) return
@@ -910,6 +913,16 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun syncDedupResetIfNeeded() {
+        val currentGen = dedupResetGeneration.get()
+        if (observedDedupResetGeneration != currentGen) {
+            observedDedupResetGeneration = currentGen
+            lastScreenHash = 0
+            lastHashAtMillis = 0L
+            lastWindowCapturedAtMillis = 0L
+        }
+    }
+
     private fun clearPendingCallbacks() {
         mainHandler.removeCallbacksAndMessages(null)
         trailingScanRunnable = null
@@ -926,6 +939,12 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
     companion object {
         private const val OCR_MIN_INTERVAL_MS = 650L
         private const val WINDOW_CAPTURED_COOLDOWN_MS = 4_000L
+
+        private val dedupResetGeneration = java.util.concurrent.atomic.AtomicLong(0L)
+
+        fun clearDedupCache() {
+            dedupResetGeneration.incrementAndGet()
+        }
 
         private val _isConnected = MutableStateFlow(false)
         val isConnected: StateFlow<Boolean> = _isConnected

@@ -334,7 +334,10 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
 
     fun deleteTransaction(id: Long) {
         viewModelScope.launch(Dispatchers.IO) {
-            repository.deleteTransaction(id)
+            val deleted = repository.deleteTransaction(id)
+            if (deleted != null) {
+                app.captureCoordinator.onTransactionsDeleted(listOf(deleted))
+            }
             CaptureGuardService.refreshNotification(getApplication())
             _statusBanner.value = "已删除该条记录"
         }
@@ -343,9 +346,12 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
     fun deleteTransactionsBatch(ids: Set<Long>) {
         if (ids.isEmpty()) return
         viewModelScope.launch(Dispatchers.IO) {
-            val count = repository.deleteTransactionsBatch(ids)
+            val deleted = repository.deleteTransactionsBatch(ids)
+            if (deleted.isNotEmpty()) {
+                app.captureCoordinator.onTransactionsDeleted(deleted)
+            }
             CaptureGuardService.refreshNotification(getApplication())
-            _statusBanner.value = "已批量删除 $count 笔账单"
+            _statusBanner.value = "已批量删除 ${deleted.size} 笔账单"
         }
     }
 

@@ -296,6 +296,33 @@ class WeChatChatTransferTracker(
         markCooldownSuppressed(normalizedPeer, amountCents, TransactionType.REFUND, timestampMillis)
     }
 
+    /**
+     * Called when the user deletes a bill in AutoLedger so opening that same transfer in WeChat
+     * immediately re-records it instead of being suppressed by in-memory caches.
+     */
+    @Synchronized
+    fun forgetDeletedTransaction(peer: String, amountCents: Long, type: TransactionType) {
+        if (amountCents <= 0L) return
+        val cleanPeer = peer.trim().removeSuffix("头像")
+        val normalizedPeer = if (cleanPeer in GENERIC_PEER_NAMES) "" else cleanPeer
+        if (type == TransactionType.EXPENSE) {
+            recentRecordedOutgoingTransfers.removeAll {
+                it.amountCents == amountCents &&
+                    (it.peerName.isBlank() || normalizedPeer.isBlank() || peersCompatible(it.peerName, normalizedPeer))
+            }
+        }
+        val iter = recentEmittedAtByKey.entries.iterator()
+        while (iter.hasNext()) {
+            val parts = iter.next().key.split('|')
+            if (parts.size == 3 && parts[1].toLongOrNull() == amountCents && parts[2] == type.name) {
+                val entryPeer = parts[0]
+                if (entryPeer == UNKNOWN_PEER || normalizedPeer.isBlank() || peersCompatible(entryPeer, normalizedPeer)) {
+                    iter.remove()
+                }
+            }
+        }
+    }
+
     @Synchronized
     fun markRemittancePageVisited(timestampMillis: Long, clickedInside: Boolean = false) {
         lastRemittanceVisitMillis = timestampMillis

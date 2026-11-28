@@ -281,8 +281,8 @@ class LedgerRepository(
         transactionDao.updateNote(id, note)
     }
 
-    suspend fun deleteTransaction(id: Long) {
-        val existing = transactionDao.getById(id) ?: return
+    suspend fun deleteTransaction(id: Long): TransactionEntity? = captureMutex.withLock {
+        val existing = transactionDao.getById(id) ?: return@withLock null
         // Reverse account delta on delete
         val account = accountDao.findByName(existing.accountName)
         if (account != null) {
@@ -296,10 +296,11 @@ class LedgerRepository(
             }
         }
         transactionDao.deleteById(id)
+        existing
     }
 
-    suspend fun deleteTransactionsBatch(ids: Set<Long>): Int = captureMutex.withLock {
-        var deleted = 0
+    suspend fun deleteTransactionsBatch(ids: Set<Long>): List<TransactionEntity> = captureMutex.withLock {
+        val deleted = mutableListOf<TransactionEntity>()
         for (id in ids) {
             val existing = transactionDao.getById(id) ?: continue
             val account = accountDao.findByName(existing.accountName)
@@ -314,9 +315,40 @@ class LedgerRepository(
                 }
             }
             transactionDao.deleteById(id)
-            deleted++
+            deleted.add(existing)
         }
         deleted
+    }
+
+    /**
+     * Checks actual SQLite ground truth before suppressing a revisited WeChat `RemittanceDetailUI`.
+     * Guarantees we never drop a transfer whose bill was deleted or never recorded!
+     */
+    suspend fun hasMatchingTransaction(
+        type: TransactionType,
+        amountCents: Long,
+        merchant: String,
+        occurredAtMillis: Long,
+        windowMillis: Long = 120_000L
+    ): Boolean {
+        val rows = transactionDao.getInRange(occurredAtMillis - windowMillis, occurredAtMillis + windowMillis)
+        val cleanMerchant = merchant.trim()
+        val genericNames = setOf(
+            "", "微信转账", "微信支付", "微信收款", "微信转账收款", "微信转账退还",
+            "微信好友转账", "微信红包", "微信退款", "对方", "朋友"
+        )
+        return rows.any { row ->
+            if (row.amountCents != amountCents) return@any false
+            val rowType = row.txType()
+            val typeOk = rowType == type || setOf(rowType, type) == setOf(TransactionType.INCOME, TransactionType.REFUND)
+            if (!typeOk) return@any false
+            val rowMerchant = row.merchant.trim()
+            cleanMerchant in genericNames ||
+                rowMerchant in genericNames ||
+                rowMerchant.equals(cleanMerchant, ignoreCase = true) ||
+                rowMerchant.contains(cleanMerchant, ignoreCase = true) ||
+                cleanMerchant.contains(rowMerchant, ignoreCase = true)
+        }
     }
 
     suspend fun updateCategoryBatch(ids: Set<Long>, category: String): Int = captureMutex.withLock {

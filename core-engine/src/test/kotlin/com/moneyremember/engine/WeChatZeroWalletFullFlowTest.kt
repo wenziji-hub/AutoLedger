@@ -14,6 +14,7 @@ import com.moneyremember.engine.parser.ChatBubbleSide
 import com.moneyremember.engine.parser.ChatRedPacketBubble
 import com.moneyremember.engine.parser.ChatRoomTransferSnapshot
 import com.moneyremember.engine.parser.ChatTransferBubble
+import com.moneyremember.engine.parser.DeletedTransactionReentryTracker
 import com.moneyremember.engine.parser.LauncherScreenMode
 import com.moneyremember.engine.parser.OcrReadingOrderSorter
 import com.moneyremember.engine.parser.OcrTextBox
@@ -30,6 +31,7 @@ import com.moneyremember.engine.parser.WeChatPaymentEnricher
 import com.moneyremember.engine.parser.WeChatScreenLayoutExtractor
 import com.moneyremember.engine.parser.WeChatWalletDetailParser
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -1820,5 +1822,117 @@ class WeChatZeroWalletFullFlowTest {
             chatTracker.consumeExternalOutgoingTransferIfAlreadyRecorded("孙奇远", 8800L, baseMillis + 260_000L),
             "Re-opening RemittanceDetailUI for an already-recorded outgoing transfer must suppress duplicate EXPENSE!"
         )
+    }
+
+    @Test
+    fun `re-opening RemittanceDetailUI after deleting bill captures outgoing accepted, pending, incoming, and stale transfers without self-sabotage`() {
+        val chatTracker = WeChatChatTransferTracker(zoneId = zone)
+        val draftTracker = WeChatPaymentDraftTracker()
+        val deletedTracker = DeletedTransactionReentryTracker()
+
+        // 1. Self-sabotage regression: enriching RemittanceDetailUI with recordToChatTracker = false
+        //    must NOT write into chatTracker before suppression check!
+        val acceptedEvent = RawAccessibilityEvent(
+            packageName = AccessibilityScreenParser.PACKAGE_WECHAT,
+            className = "com.tencent.mm.plugin.remittance.ui.RemittanceDetailUI",
+            screenTexts = listOf(
+                "孙奇远 (*远) 已收款",
+                "¥25.00",
+                "转账时间",
+                "2026年11月27日 18:14:00",
+                "收款时间",
+                "2026年11月27日 18:14:20"
+            ),
+            timestampMillis = baseMillis
+        )
+        val parsedAccepted = engine.parseAccessibility(acceptedEvent)
+        assertNotNull(parsedAccepted, "Nickname with space & masked real name must parse cleanly!")
+        assertEquals("孙奇远", parsedAccepted!!.merchant)
+        assertEquals(2500L, parsedAccepted.amountCents)
+        assertEquals(TransactionType.EXPENSE, parsedAccepted.type)
+
+        val enrichedAccepted = WeChatPaymentEnricher.enrich(
+            parsed = parsedAccepted,
+            screenTexts = acceptedEvent.screenTexts,
+            activeChatPeer = "孙奇远",
+            timestampMillis = baseMillis,
+            paymentDraftTracker = draftTracker,
+            chatTracker = chatTracker,
+            recordToChatTracker = false
+        )
+        assertFalse(
+            chatTracker.consumeExternalOutgoingTransferIfAlreadyRecorded(
+                peer = enrichedAccepted.merchant,
+                amountCents = enrichedAccepted.amountCents,
+                timestampMillis = baseMillis
+            ),
+            "Enriching with recordToChatTracker=false must NEVER self-suppress the very transfer it just parsed!"
+        )
+
+        // 2. After recording and then DELETING the bill, forgetDeletedTransaction clears tracker &
+        //    DeletedTransactionReentryTracker persists across restart and allows re-recording even > 24h old!
+        WeChatPaymentEnricher.recordOutgoingTransferIfNeeded(enrichedAccepted, acceptedEvent.screenTexts, chatTracker)
+        chatTracker.forgetDeletedTransaction("孙奇远", 2500L, TransactionType.EXPENSE)
+        deletedTracker.recordDeleted(
+            amountCents = 2500L,
+            type = TransactionType.EXPENSE,
+            merchant = "孙奇远",
+            occurredAtMillis = enrichedAccepted.occurredAtMillis,
+            deletedAtMillis = baseMillis + 60_000L
+        )
+        val restoredTracker = DeletedTransactionReentryTracker()
+        restoredTracker.restore(deletedTracker.serialize(baseMillis + 60_000L), baseMillis + 120_000L)
+
+        // Even 24 hours later, allowHistoricalReentry parses the deleted transfer and matches restoredTracker!
+        val staleEvent = acceptedEvent.copy(timestampMillis = baseMillis + 24 * 60 * 60 * 1000L)
+        assertNull(engine.parseAccessibility(staleEvent, allowHistoricalReentry = false))
+        val reentryParsed = engine.parseAccessibility(staleEvent, allowHistoricalReentry = true)
+        assertNotNull(reentryParsed)
+        assertTrue(restoredTracker.matches(reentryParsed!!, baseMillis + 24 * 60 * 60 * 1000L))
+        assertFalse(
+            chatTracker.consumeExternalOutgoingTransferIfAlreadyRecorded("孙奇远", 2500L, baseMillis + 120_000L),
+            "forgetDeletedTransaction must clear in-memory suppression immediately!"
+        )
+
+        // 3. Pending outgoing transfer on RemittanceDetailUI parses when allowHistoricalReentry = true (deleted/missing bill)
+        val pendingEvent = RawAccessibilityEvent(
+            packageName = AccessibilityScreenParser.PACKAGE_WECHAT,
+            className = "com.tencent.mm.plugin.remittance.ui.RemittanceDetailUI",
+            screenTexts = listOf(
+                "待孙奇远确认收款",
+                "￥18.80",
+                "1天内对方未收款，将退还给你",
+                "重发转账消息",
+                "转账时间",
+                "2026年11月27日 18:10:00"
+            ),
+            timestampMillis = baseMillis
+        )
+        assertNull(engine.parseAccessibility(pendingEvent, allowHistoricalReentry = false))
+        val pendingReentry = engine.parseAccessibility(pendingEvent, allowHistoricalReentry = true)
+        assertNotNull(pendingReentry)
+        assertEquals(1880L, pendingReentry!!.amountCents)
+        assertEquals(TransactionType.EXPENSE, pendingReentry.type)
+        assertEquals("孙奇远", pendingReentry.merchant)
+
+        // 4. WeChat 8.0.5x+ incoming RemittanceDetailUI with bare "已收款" + "查看零钱" (no "已存入零钱") parses as INCOME!
+        val incomingEvent = RawAccessibilityEvent(
+            packageName = AccessibilityScreenParser.PACKAGE_WECHAT,
+            className = "com.tencent.mm.plugin.remittance.ui.RemittanceDetailUI",
+            screenTexts = listOf(
+                "已收款",
+                "￥66.00",
+                "查看零钱",
+                "转账时间",
+                "2026年11月27日 18:10:00",
+                "收款时间",
+                "2026年11月27日 18:11:00"
+            ),
+            timestampMillis = baseMillis
+        )
+        val parsedIncoming = engine.parseAccessibility(incomingEvent)
+        assertNotNull(parsedIncoming, "Incoming RemittanceDetailUI with 已收款 + 查看零钱 must parse as INCOME!")
+        assertEquals(6600L, parsedIncoming!!.amountCents)
+        assertEquals(TransactionType.INCOME, parsedIncoming.type)
     }
 }

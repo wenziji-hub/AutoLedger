@@ -34,9 +34,14 @@ class CaptureEngine {
     fun parseAccessibility(
         event: RawAccessibilityEvent,
         customRules: List<CategoryRule> = emptyList(),
-        captureSource: CaptureSource = CaptureSource.ACCESSIBILITY
+        captureSource: CaptureSource = CaptureSource.ACCESSIBILITY,
+        allowHistoricalReentry: Boolean = false
     ): ParsedTransaction? {
-        val parsed = AccessibilityScreenParser.parse(event, captureSource = captureSource) ?: return null
+        val parsed = AccessibilityScreenParser.parse(
+            event = event,
+            captureSource = captureSource,
+            allowHistoricalReentry = allowHistoricalReentry
+        ) ?: return null
         return parsed.copy(category = AutoCategorizer.categorize(parsed, customRules))
     }
 

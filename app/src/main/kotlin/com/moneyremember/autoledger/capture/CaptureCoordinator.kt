@@ -1,6 +1,7 @@
 package com.moneyremember.autoledger.capture
 
 import android.content.Context
+import com.moneyremember.autoledger.data.db.TransactionEntity
 import com.moneyremember.autoledger.data.prefs.AppSettingsStore
 import com.moneyremember.autoledger.data.repository.CapturePersistResult
 import com.moneyremember.autoledger.data.repository.LedgerRepository
@@ -21,6 +22,7 @@ import com.moneyremember.engine.parser.ChatBubbleSide
 import com.moneyremember.engine.parser.ChatRedPacketBubble
 import com.moneyremember.engine.parser.ChatRoomTransferSnapshot
 import com.moneyremember.engine.parser.ChatTransferBubble
+import com.moneyremember.engine.parser.DeletedTransactionReentryTracker
 import com.moneyremember.engine.parser.OcrReadingOrderSorter
 import com.moneyremember.engine.parser.OcrValidationOutcome
 import com.moneyremember.engine.parser.PositionedOcrLine
@@ -65,6 +67,10 @@ class CaptureCoordinator(
     private val weChatPayServiceTracker = WeChatPayServiceCardTracker()
     private val paymentDraftTracker = WeChatPaymentDraftTracker()
     private val weChatOcrGuard = WeChatOcrGuard()
+    private val deletedReentryTracker = DeletedTransactionReentryTracker()
+    private val reentryPrefs by lazy {
+        context.applicationContext.getSharedPreferences("autoledger_deleted_reentry", Context.MODE_PRIVATE)
+    }
 
     @Volatile
     private var cachedAutoCaptureEnabled: Boolean = true
@@ -79,6 +85,10 @@ class CaptureCoordinator(
     private var lastOcrErrorLoggedAtMillis: Long = 0L
 
     init {
+        runCatching {
+            val saved = reentryPrefs.getString("entries", null)
+            deletedReentryTracker.restore(saved, System.currentTimeMillis())
+        }
         scope.launch {
             settingsStore.settingsFlow.collectLatest { settings ->
                 cachedAutoCaptureEnabled = settings.autoCaptureEnabled
@@ -86,6 +96,31 @@ class CaptureCoordinator(
                 cachedWalletDetailSyncEnabled = settings.walletDetailSyncEnabled
             }
         }
+    }
+
+    fun onTransactionsDeleted(deleted: List<TransactionEntity>) {
+        if (deleted.isEmpty()) return
+        val now = System.currentTimeMillis()
+        for (tx in deleted) {
+            val txType = tx.txType()
+            deletedReentryTracker.recordDeleted(
+                amountCents = tx.amountCents,
+                type = txType,
+                merchant = tx.merchant,
+                occurredAtMillis = tx.occurredAtMillis,
+                deletedAtMillis = now
+            )
+            weChatChatTracker.forgetDeletedTransaction(
+                peer = tx.merchant,
+                amountCents = tx.amountCents,
+                type = txType
+            )
+        }
+        runCatching {
+            reentryPrefs.edit().putString("entries", deletedReentryTracker.serialize(now)).apply()
+        }
+        weChatOcrGuard.resetWindow()
+        AutoLedgerAccessibilityService.clearDedupCache()
     }
 
     fun isKindaFallbackOcrEnabledFast(): Boolean =
@@ -345,7 +380,12 @@ class CaptureCoordinator(
 
             // 3. Parse payment result / red packet detail / QR receipt / bill detail pages via pure Accessibility
             val customRules = repository.getCustomEngineRules()
-            val rawParsed = engine.parseAccessibility(event, customRules, CaptureSource.ACCESSIBILITY)
+            val rawParsed = parseScreenWithReentryFallback(
+                event = event,
+                activeChatPeer = activeChatPeer,
+                customRules = customRules,
+                captureSource = CaptureSource.ACCESSIBILITY
+            )
             if (rawParsed == null) {
                 if (settings.debugVerboseCaptureLog || AccessibilityScreenParser.isPotentiallyPayScreen(event)) {
                     val clsShort = event.className.substringAfterLast('.').ifBlank { event.packageName }
@@ -359,10 +399,18 @@ class CaptureCoordinator(
                 return@launch
             }
 
-            val parsed = enrichWeChatPaymentResult(rawParsed, event.screenTexts, activeChatPeer, event.timestampMillis, customRules)
+            val parsed = enrichWeChatPaymentResult(
+                parsed = rawParsed,
+                screenTexts = event.screenTexts,
+                activeChatPeer = activeChatPeer,
+                timestampMillis = event.timestampMillis,
+                customRules = customRules,
+                recordToChatTracker = false
+            )
             if (shouldSuppressAlreadyRecordedRemittanceDetail(event.className, parsed, event.screenTexts, event.timestampMillis)) {
                 return@launch
             }
+            WeChatPaymentEnricher.recordOutgoingTransferIfNeeded(parsed, event.screenTexts, weChatChatTracker)
             if (parsed.platform == PaymentPlatform.WECHAT && parsed.type == TransactionType.REFUND) {
                 weChatChatTracker.markExternalRefundRecorded(parsed.merchant, parsed.amountCents, event.timestampMillis)
             }
@@ -434,9 +482,14 @@ class CaptureCoordinator(
                 return@launch
             }
 
-            // 4. Parse strictly verified payment completion screen
+            // 4. Parse strictly verified payment completion screen (with deleted/missing transfer reentry support)
             val customRules = repository.getCustomEngineRules()
-            val rawParsed = engine.parseAccessibility(ocrEvent, customRules, CaptureSource.OCR)
+            val rawParsed = parseScreenWithReentryFallback(
+                event = ocrEvent,
+                activeChatPeer = activeChatPeer,
+                customRules = customRules,
+                captureSource = CaptureSource.OCR
+            )
             if (rawParsed == null) {
                 if (settings.debugVerboseCaptureLog) {
                     val clsShort = activityClass.substringAfterLast('.').ifBlank { activityClass }
@@ -477,10 +530,18 @@ class CaptureCoordinator(
             }
 
             onCaptured()
-            val parsed = enrichWeChatPaymentResult(validated, ocrLines, activeChatPeer, timestampMillis, customRules)
+            val parsed = enrichWeChatPaymentResult(
+                parsed = validated,
+                screenTexts = ocrLines,
+                activeChatPeer = activeChatPeer,
+                timestampMillis = timestampMillis,
+                customRules = customRules,
+                recordToChatTracker = false
+            )
             if (shouldSuppressAlreadyRecordedRemittanceDetail(activityClass, parsed, ocrLines, timestampMillis)) {
                 return@launch
             }
+            WeChatPaymentEnricher.recordOutgoingTransferIfNeeded(parsed, ocrLines, weChatChatTracker)
             if (parsed.platform == PaymentPlatform.WECHAT && parsed.type == TransactionType.REFUND) {
                 weChatChatTracker.markExternalRefundRecorded(parsed.merchant, parsed.amountCents, timestampMillis)
             }
@@ -545,7 +606,62 @@ class CaptureCoordinator(
         }
     }
 
-    private fun shouldSuppressAlreadyRecordedRemittanceDetail(
+    private suspend fun parseScreenWithReentryFallback(
+        event: RawAccessibilityEvent,
+        activeChatPeer: String,
+        customRules: List<CategoryRule>,
+        captureSource: CaptureSource
+    ): ParsedTransaction? {
+        engine.parseAccessibility(event, customRules, captureSource, allowHistoricalReentry = false)?.let {
+            return it
+        }
+        if (event.packageName != AccessibilityScreenParser.PACKAGE_WECHAT) return null
+        val clsSimple = event.className.substringAfterLast('.').lowercase()
+        val isTransferOrBillDetail = (clsSimple.contains("remittance") && clsSimple.contains("detail")) ||
+            clsSimple == "uipagefragmentactivity" ||
+            clsSimple.contains("walletorderinfo")
+        if (!isTransferOrBillDetail) return null
+
+        val reentryCandidate = engine.parseAccessibility(
+            event = event,
+            customRules = customRules,
+            captureSource = captureSource,
+            allowHistoricalReentry = true
+        ) ?: return null
+
+        val previewEnriched = enrichWeChatPaymentResult(
+            parsed = reentryCandidate,
+            screenTexts = event.screenTexts,
+            activeChatPeer = activeChatPeer,
+            timestampMillis = event.timestampMillis,
+            customRules = customRules,
+            recordToChatTracker = false
+        )
+
+        // 1. Explicitly deleted bill -> always allow re-recording regardless of transfer age or pending status!
+        if (deletedReentryTracker.matches(previewEnriched, event.timestampMillis)) {
+            return reentryCandidate
+        }
+
+        // 2. Fresh same-day (<= 12h) pending outgoing transfer on RemittanceDetailUI whose bill is NOT in SQLite
+        //    (e.g. missed earlier or user deleted it before restarting/updating the app) -> allow capturing!
+        val ageMs = event.timestampMillis - previewEnriched.occurredAtMillis
+        if (ageMs in -60_000L..(12 * 60 * 60 * 1000L)) {
+            val alreadyInDb = repository.hasMatchingTransaction(
+                type = previewEnriched.type,
+                amountCents = previewEnriched.amountCents,
+                merchant = previewEnriched.merchant,
+                occurredAtMillis = previewEnriched.occurredAtMillis,
+                windowMillis = 120_000L
+            )
+            if (!alreadyInDb) {
+                return reentryCandidate
+            }
+        }
+        return null
+    }
+
+    private suspend fun shouldSuppressAlreadyRecordedRemittanceDetail(
         activityClass: String,
         parsed: ParsedTransaction,
         screenTexts: List<String>,
@@ -558,8 +674,39 @@ class CaptureCoordinator(
         val joined = screenTexts.joinToString(" ")
         val isPaySuccess = joined.contains("支付成功") || joined.contains("付款成功")
         if (isPaySuccess) return false
-        // Re-opening a transfer detail screen ("孙奇远已收款") for an outgoing transfer we already recorded
-        // when sent must NEVER insert a duplicate identical expense!
+
+        // Never suppress a bill the user explicitly deleted to re-record!
+        if (deletedReentryTracker.matches(parsed, timestampMillis)) {
+            return false
+        }
+
+        // Check actual SQLite ground truth around the transfer's exact embedded timestamp
+        if (repository.hasMatchingTransaction(
+                type = TransactionType.EXPENSE,
+                amountCents = parsed.amountCents,
+                merchant = parsed.merchant,
+                occurredAtMillis = parsed.occurredAtMillis,
+                windowMillis = 120_000L
+            )
+        ) {
+            weChatChatTracker.consumeExternalOutgoingTransferIfAlreadyRecorded(
+                peer = parsed.merchant,
+                amountCents = parsed.amountCents,
+                timestampMillis = timestampMillis
+            )
+            return true
+        }
+
+        // Only suppress via in-memory pending queue if a matching EXPENSE still exists in SQLite within 24h
+        val existsIn24h = repository.hasMatchingTransaction(
+            type = TransactionType.EXPENSE,
+            amountCents = parsed.amountCents,
+            merchant = parsed.merchant,
+            occurredAtMillis = timestampMillis,
+            windowMillis = 24 * 60 * 60 * 1000L
+        )
+        if (!existsIn24h) return false
+
         return weChatChatTracker.consumeExternalOutgoingTransferIfAlreadyRecorded(
             peer = parsed.merchant,
             amountCents = parsed.amountCents,
@@ -572,7 +719,8 @@ class CaptureCoordinator(
         screenTexts: List<String>,
         activeChatPeer: String,
         timestampMillis: Long,
-        customRules: List<CategoryRule>
+        customRules: List<CategoryRule>,
+        recordToChatTracker: Boolean = false
     ): ParsedTransaction {
         return WeChatPaymentEnricher.enrich(
             parsed = parsed,
@@ -581,7 +729,8 @@ class CaptureCoordinator(
             timestampMillis = timestampMillis,
             paymentDraftTracker = paymentDraftTracker,
             chatTracker = weChatChatTracker,
-            customRules = customRules
+            customRules = customRules,
+            recordToChatTracker = recordToChatTracker
         )
     }
 
@@ -782,6 +931,12 @@ class CaptureCoordinator(
     ) {
         when (val result = repository.persistCapturedTransaction(parsed, packageOrSender, rawText)) {
             is CapturePersistResult.Inserted -> {
+                val now = System.currentTimeMillis()
+                if (deletedReentryTracker.consumeMatch(parsed, now)) {
+                    runCatching {
+                        reentryPrefs.edit().putString("entries", deletedReentryTracker.serialize(now)).apply()
+                    }
+                }
                 if (overlayEnabled) {
                     overlay.show(result.entity, overlayTimeoutSeconds)
                 }

@@ -61,9 +61,9 @@ object AccessibilityScreenParser {
         "由对方发起", "账单明细", "收支明细"
     )
 
-    private val namedRecipientAcceptedRegex = Regex("""^([^\s:：,，|]{1,20}?)(?:已收钱|已收款)$""")
-    private val namedRecipientRefundedRegex = Regex("""^([^\s:：,，|]{1,20}?)(?:已退还|已被退还)$""")
-    private val pendingRecipientRegex = Regex("""^待([^:：,，|]{1,24}?)(?:确认)?(?:收款|收钱)$""")
+    private val namedRecipientAcceptedRegex = Regex("""^([^:：,，|\n]{1,28}?)\s*(?:已收钱|已收款)$""")
+    private val namedRecipientRefundedRegex = Regex("""^([^:：,，|\n]{1,28}?)\s*(?:已退还|已被退还)$""")
+    private val pendingRecipientRegex = Regex("""^待([^:：,，|\n]{1,28}?)(?:确认)?(?:收款|收钱)$""")
     private val ocrPaySuccessRegex = Regex("""^[\p{P}\p{S}A-Za-z0-9\s]{0,4}(?:支付成功|付款成功|已完成支付)$""")
     private val maskedRealNameSuffixRegex = Regex("""\s*[（(]\*+[^)）]{1,4}[)）]$""")
     private val cnDateTimeRegex = Regex("""(\d{4})年(\d{1,2})月(\d{1,2})日\s*(\d{1,2}):(\d{2})(?::(\d{2}))?""")
@@ -142,7 +142,8 @@ object AccessibilityScreenParser {
 
     fun parse(
         event: RawAccessibilityEvent,
-        captureSource: CaptureSource = CaptureSource.ACCESSIBILITY
+        captureSource: CaptureSource = CaptureSource.ACCESSIBILITY,
+        allowHistoricalReentry: Boolean = false
     ): ParsedTransaction? {
         if (event.packageName !in SUPPORTED_PACKAGES) return null
 
@@ -204,7 +205,7 @@ object AccessibilityScreenParser {
         }
 
         val parsed = when (event.packageName) {
-            PACKAGE_WECHAT -> parseWeChatScreen(tokens, joined, event.timestampMillis, clsSimple)
+            PACKAGE_WECHAT -> parseWeChatScreen(tokens, joined, event.timestampMillis, clsSimple, allowHistoricalReentry)
             PACKAGE_ALIPAY -> parseAlipayScreen(tokens, joined, event.timestampMillis)
             PACKAGE_UNIONPAY -> parseGenericPayScreen(tokens, joined, PaymentPlatform.UNIONPAY, "云闪付", event.timestampMillis)
             PACKAGE_MEITUAN -> parseGenericPayScreen(tokens, joined, PaymentPlatform.MEITUAN, "美团支付", event.timestampMillis)
@@ -311,14 +312,18 @@ object AccessibilityScreenParser {
         val m = namedRecipientAcceptedRegex.matchEntire(token.trim()) ?: return false
         val subject = m.groupValues[1].trim()
         return subject.isNotEmpty() &&
-            subject !in setOf("你", "我", "微信支付", "微信", "二维码", "收款码")
+            subject !in setOf("你", "我", "微信支付", "微信", "二维码", "收款码", "确认", "待确认", "待你", "待你确认", "请", "未", "已") &&
+            !subject.startsWith("你") &&
+            !subject.startsWith("待")
     }
 
     private fun isNamedOtherRefunded(token: String): Boolean {
         val m = namedRecipientRefundedRegex.matchEntire(token.trim()) ?: return false
         val subject = m.groupValues[1].trim()
         return subject.isNotEmpty() &&
-            subject !in setOf("你", "我", "微信支付", "微信")
+            subject !in setOf("你", "我", "微信支付", "微信", "过期", "已过期", "未收款") &&
+            !subject.startsWith("你") &&
+            !subject.contains("未收款")
     }
 
     private fun extractNamedRecipient(tokens: List<String>): String? {
@@ -353,7 +358,8 @@ object AccessibilityScreenParser {
         tokens: List<String>,
         joined: String,
         timestampMillis: Long,
-        clsSimple: String = ""
+        clsSimple: String = "",
+        allowHistoricalReentry: Boolean = false
     ): ParsedTransaction? {
         // Never record when YOU returned someone else's incoming transfer (money never entered your wallet!)
         // IMPORTANT: "已退还给你" means PEER returned YOUR transfer -> MUST NOT be blocked!
@@ -430,7 +436,8 @@ object AccessibilityScreenParser {
         val hasPaySuccess = tokens.any {
             ocrPaySuccessRegex.matches(it) || it.startsWith("已支付")
         }
-        val isPendingRemittanceDetailRevisit = clsSimple.contains("remittance") &&
+        val isPendingRemittanceDetailRevisit = !allowHistoricalReentry &&
+            clsSimple.contains("remittance") &&
             clsSimple.contains("detail") &&
             !recipientAcceptedYourTransfer &&
             !hasPaySuccess &&
@@ -487,6 +494,9 @@ object AccessibilityScreenParser {
         }
         val isQrCollectScreen = clsSimple == "collectmainui" ||
             tokens.any { t -> t.contains("二维码收款") || t.contains("收款助手") || t.contains("个人收钱") || t.contains("扫一扫向我付钱") }
+        val hasIncomingWalletAction = tokens.any { t ->
+            t.contains("查看零钱") || t.contains("查看我的零钱") || t.contains("转入零钱通") || t.contains("零钱明细")
+        }
         val hasIncomeMarker = !recipientAcceptedYourTransfer && !hasTransferSent && !hasRefundMarker && tokens.any {
             it.contains("你已收款") ||
                 it.contains("你已收钱") ||
@@ -500,9 +510,9 @@ object AccessibilityScreenParser {
                 it.contains("收到转账") ||
                 it.contains("向你付款") ||
                 it == "收款成功" ||
-                ((it == "已收款" || it == "已收钱") && (hasStoredToWallet || isQrCollectScreen)) ||
+                ((it == "已收款" || it == "已收钱") && (hasStoredToWallet || hasIncomingWalletAction || isQrCollectScreen)) ||
                 (isQrCollectScreen && it.contains("已付款")) ||
-                (it == "收款时间" && hasStoredToWallet)
+                (it == "收款时间" && (hasStoredToWallet || hasIncomingWalletAction))
         }
         val isBillDetail = tokens.any { it == "微信支付凭证" || it == "账单详情" || it == "当前状态" }
 
@@ -552,7 +562,10 @@ object AccessibilityScreenParser {
             } else {
                 null
             }
-        if (embeddedMillis != null) {
+        // On RemittanceDetailUI / Bill Detail screens, keep the stateless default cutoff at 30 min so
+        // viewing old details never creates duplicates unless CaptureCoordinator explicitly enables
+        // `allowHistoricalReentry` (e.g. user deleted a bill or opened a same-day transfer missing from DB).
+        if (embeddedMillis != null && !allowHistoricalReentry) {
             val pastAgeMs = timestampMillis - embeddedMillis
             if (pastAgeMs > 30 * 60 * 1000L) {
                 return null

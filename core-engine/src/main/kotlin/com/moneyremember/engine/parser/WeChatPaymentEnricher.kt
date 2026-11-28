@@ -27,25 +27,16 @@ object WeChatPaymentEnricher {
         timestampMillis: Long,
         paymentDraftTracker: WeChatPaymentDraftTracker,
         chatTracker: WeChatChatTransferTracker,
-        customRules: List<CategoryRule> = emptyList()
+        customRules: List<CategoryRule> = emptyList(),
+        recordToChatTracker: Boolean = true
     ): ParsedTransaction {
         if (parsed.platform != PaymentPlatform.WECHAT) return parsed
 
         var enriched = parsed
         val normalizedJoined = screenTexts.joinToString(" ") { AccessibilityScreenParser.normalizeOcrTextNoise(it) }
 
-        val isPendingOutgoingTransfer = enriched.type == TransactionType.EXPENSE &&
-            (normalizedJoined.contains("确认收款") || normalizedJoined.contains("待对方收款") ||
-                normalizedJoined.contains("待朋友收款") || normalizedJoined.contains("转账成功") ||
-                normalizedJoined.contains("已发起转账")) &&
-            !normalizedJoined.contains("已收款") &&
-            !normalizedJoined.contains("已收钱") &&
-            !normalizedJoined.contains("已被接收")
-
-        val isAlreadyAcceptedOutgoingTransfer = enriched.type == TransactionType.EXPENSE &&
-            !isPendingOutgoingTransfer &&
-            (normalizedJoined.contains("转账时间") || normalizedJoined.contains("已收款") ||
-                normalizedJoined.contains("已收钱") || normalizedJoined.contains("已被接收"))
+        val isPendingOutgoingTransfer = isPendingOutgoingTransferText(enriched.type, normalizedJoined)
+        val isAlreadyAcceptedOutgoingTransfer = isAlreadyAcceptedOutgoingTransferText(enriched.type, normalizedJoined, isPendingOutgoingTransfer)
 
         val isIncomingTransfer = enriched.type == TransactionType.INCOME &&
             enriched.merchant in setOf("微信转账收款", "微信收款") &&
@@ -89,6 +80,22 @@ object WeChatPaymentEnricher {
             enriched = enriched.copy(category = AutoCategorizer.categorize(enriched, customRules))
         }
 
+        if (recordToChatTracker) {
+            recordOutgoingTransferIfNeeded(enriched, screenTexts, chatTracker)
+        }
+
+        return enriched
+    }
+
+    fun recordOutgoingTransferIfNeeded(
+        enriched: ParsedTransaction,
+        screenTexts: List<String>,
+        chatTracker: WeChatChatTransferTracker
+    ) {
+        if (enriched.platform != PaymentPlatform.WECHAT) return
+        val normalizedJoined = screenTexts.joinToString(" ") { AccessibilityScreenParser.normalizeOcrTextNoise(it) }
+        val isPendingOutgoingTransfer = isPendingOutgoingTransferText(enriched.type, normalizedJoined)
+        val isAlreadyAcceptedOutgoingTransfer = isAlreadyAcceptedOutgoingTransferText(enriched.type, normalizedJoined, isPendingOutgoingTransfer)
         if (isPendingOutgoingTransfer || isAlreadyAcceptedOutgoingTransfer) {
             chatTracker.markExternalOutgoingTransferRecorded(
                 peer = enriched.merchant,
@@ -97,7 +104,26 @@ object WeChatPaymentEnricher {
                 isPending = isPendingOutgoingTransfer
             )
         }
+    }
 
-        return enriched
+    private fun isPendingOutgoingTransferText(type: TransactionType, normalizedJoined: String): Boolean {
+        return type == TransactionType.EXPENSE &&
+            (normalizedJoined.contains("确认收款") || normalizedJoined.contains("待对方收款") ||
+                normalizedJoined.contains("待朋友收款") || normalizedJoined.contains("转账成功") ||
+                normalizedJoined.contains("已发起转账")) &&
+            !normalizedJoined.contains("已收款") &&
+            !normalizedJoined.contains("已收钱") &&
+            !normalizedJoined.contains("已被接收")
+    }
+
+    private fun isAlreadyAcceptedOutgoingTransferText(
+        type: TransactionType,
+        normalizedJoined: String,
+        isPendingOutgoingTransfer: Boolean
+    ): Boolean {
+        return type == TransactionType.EXPENSE &&
+            !isPendingOutgoingTransfer &&
+            (normalizedJoined.contains("转账时间") || normalizedJoined.contains("已收款") ||
+                normalizedJoined.contains("已收钱") || normalizedJoined.contains("已被接收"))
     }
 }
