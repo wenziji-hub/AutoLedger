@@ -3,6 +3,7 @@ package com.moneyremember.autoledger.ui.screens
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -62,7 +63,6 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.moneyremember.autoledger.BuildConfig
-import com.moneyremember.autoledger.capture.AccessibilityBlackboxLogger
 import com.moneyremember.autoledger.capture.PermissionGuardHelper
 import com.moneyremember.autoledger.capture.SimulationScenario
 import com.moneyremember.autoledger.shizuku.ShizukuAvailability
@@ -91,7 +91,6 @@ fun GuardCenterScreen(
     viewModel: LedgerViewModel,
     onRequestSmsPermission: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
-    onRequestLocationGuardPermission: () -> Unit,
     onPickOfficialBillCsv: () -> Unit
 ) {
     val context = LocalContext.current
@@ -101,7 +100,6 @@ fun GuardCenterScreen(
     val captureLogs by viewModel.captureLogs.collectAsState()
     val updateState by viewModel.updateState.collectAsState()
     val shizukuState by viewModel.shizukuState.collectAsState()
-    val bgProtection by viewModel.backgroundProtectionStatus.collectAsState()
     val pendingZipImport by viewModel.pendingZipImport.collectAsState()
     val emailSyncState by viewModel.emailSyncState.collectAsState()
 
@@ -113,11 +111,6 @@ fun GuardCenterScreen(
     var repoInput by remember(settings.githubRepo) { mutableStateOf(settings.githubRepo) }
     var mirrorInput by remember(settings.mirrorProxyPrefix) { mutableStateOf(settings.mirrorProxyPrefix) }
     var showAdvancedUpdateConfig by remember { mutableStateOf(false) }
-    var blackboxReport by remember { mutableStateOf(AccessibilityBlackboxLogger.buildFullDiagnosticReport(context)) }
-    var showBlackboxPreview by remember { mutableStateOf(false) }
-    var showShizukuCard by remember(shizukuState.daemonWatchdogRunning) {
-        mutableStateOf(shizukuState.daemonWatchdogRunning || shizukuState.availability == ShizukuAvailability.READY)
-    }
 
     var showEmailSyncPanel by remember { mutableStateOf(settings.emailAddress.isNotBlank()) }
     var emailInput by remember(settings.emailAddress) { mutableStateOf(settings.emailAddress) }
@@ -382,27 +375,30 @@ fun GuardCenterScreen(
             }
         }
 
-        // 2.2 Enhanced Non-Root / Zero-Wi-Fi Background Protection Card (Ported from dsh-Go)
+        // 2.2 Shizuku Core Anti-Drop Accessibility Guard (Primary Recommended Solution)
         item {
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(18.dp),
+                border = BorderStroke(1.2.dp, TealPrimary.copy(alpha = 0.35f)),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
             ) {
                 Column(
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    val shieldBadgeText = when {
-                        bgProtection.silentAudioActive && bgProtection.locationGuardActive -> "双保护运行中"
-                        bgProtection.locationGuardActive -> "定位保护运行中"
-                        bgProtection.silentAudioActive -> "静音保护运行中"
-                        settings.silentAudioGuardEnabled || settings.locationGuardEnabled -> "待完成授权"
-                        else -> "推荐开启"
+                    val badgeText = when {
+                        shizukuState.daemonWatchdogRunning -> "15秒独立守护中"
+                        shizukuState.writeSecureSettingsGranted -> "永久自愈已生效"
+                        shizukuState.availability == ShizukuAvailability.READY -> "已就绪·待激活"
+                        shizukuState.availability == ShizukuAvailability.PERMISSION_REQUIRED -> "待授权"
+                        shizukuState.availability == ShizukuAvailability.NOT_RUNNING -> "未启动"
+                        else -> "强烈推荐"
                     }
-                    val shieldBadgeColor = when {
-                        bgProtection.isAnyEnhancedProtectionActive -> IncomeGreen
-                        settings.silentAudioGuardEnabled || settings.locationGuardEnabled -> WarningAmber
+                    val badgeColor = when {
+                        shizukuState.daemonWatchdogRunning || shizukuState.writeSecureSettingsGranted -> IncomeGreen
+                        shizukuState.availability == ShizukuAvailability.READY ||
+                            shizukuState.availability == ShizukuAvailability.PERMISSION_REQUIRED -> WarningAmber
                         else -> TealPrimary
                     }
 
@@ -413,441 +409,148 @@ fun GuardCenterScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "防清后台增强保护（免 Wi-Fi）",
+                                text = "Shizuku 永久防掉无障碍守护",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold
                             )
                             Text(
-                                text = "防止小米/HyperOS 清理后台或息屏杀掉进程导致无障碍自动关闭（免 Root、免 Shizuku）",
+                                text = "彻底解决小米/澎湃 OS 划后台自动关闭无障碍的核心方案（免 Root）",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                color = TealPrimary,
+                                fontWeight = FontWeight.Medium
                             )
                         }
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = shieldBadgeText,
+                            text = badgeText,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
-                            color = shieldBadgeColor,
+                            color = badgeColor,
                             modifier = Modifier
                                 .clip(RoundedCornerShape(8.dp))
-                                .background(shieldBadgeColor.copy(alpha = 0.13f))
+                                .background(badgeColor.copy(alpha = 0.13f))
                                 .padding(horizontal = 8.dp, vertical = 4.dp)
                         )
                     }
 
-                    HorizontalDivider()
-
-                    // Toggle 1: Silent Background Audio (Zero permissions)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .weight(1f)
-                                .padding(end = 10.dp),
-                            verticalArrangement = Arrangement.spacedBy(2.dp)
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    text = "静音音频防杀保护",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                val audioTagText = when {
-                                    bgProtection.silentAudioActive -> "运行中"
-                                    bgProtection.silentAudioFailed -> "设备受限"
-                                    settings.silentAudioGuardEnabled -> "启动中"
-                                    else -> "免权限"
-                                }
-                                val audioTagColor = when {
-                                    bgProtection.silentAudioActive -> IncomeGreen
-                                    bgProtection.silentAudioFailed -> ExpenseRed
-                                    else -> TealPrimary
-                                }
-                                Text(
-                                    text = audioTagText,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = audioTagColor,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(audioTagColor.copy(alpha = 0.12f))
-                                        .padding(horizontal = 6.dp, vertical = 1.dp)
-                                )
-                            }
-                            Text(
-                                text = "循环无声空音轨（不占音频焦点，绝不打断音乐、视频与微信语音），系统清后台时自动跳过本应用",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Switch(
-                            checked = settings.silentAudioGuardEnabled,
-                            onCheckedChange = { viewModel.toggleSilentAudioGuard(it) }
-                        )
-                    }
-
-                    HorizontalDivider()
-
-                    // Toggle 2: Coarse Background Location FGS Protection
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .weight(1f)
-                                .padding(end = 10.dp),
-                            verticalArrangement = Arrangement.spacedBy(2.dp)
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    text = "后台低功耗定位保护",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                val locTagText = when {
-                                    bgProtection.locationGuardActive -> "运行中"
-                                    !settings.locationGuardEnabled -> "最强防杀"
-                                    !bgProtection.hasCoarseLocation -> "待授权位置"
-                                    !bgProtection.hasBackgroundLocation -> "需始终允许"
-                                    !bgProtection.systemLocationEnabled -> "系统定位已关"
-                                    bgProtection.locationGuardFailed -> "暂不可用"
-                                    else -> "启动中"
-                                }
-                                val locTagColor = when {
-                                    bgProtection.locationGuardActive -> IncomeGreen
-                                    !settings.locationGuardEnabled -> TealPrimary
-                                    bgProtection.locationGuardFailed -> ExpenseRed
-                                    else -> WarningAmber
-                                }
-                                Text(
-                                    text = locTagText,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = locTagColor,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(locTagColor.copy(alpha = 0.12f))
-                                        .padding(horizontal = 6.dp, vertical = 1.dp)
-                                )
-                            }
-                            Text(
-                                text = "升级为低功耗定位前台服务（60 秒网络粗略心跳、不开 GPS、绝不读取/保存或上传坐标），清后台与锁屏最难被杀",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Switch(
-                            checked = settings.locationGuardEnabled,
-                            onCheckedChange = { enabled ->
-                                viewModel.toggleLocationGuard(enabled)
-                                if (enabled && (!bgProtection.hasBackgroundLocation || !bgProtection.systemLocationEnabled)) {
-                                    onRequestLocationGuardPermission()
-                                }
-                            }
-                        )
-                    }
-
-                    if (settings.locationGuardEnabled && !bgProtection.locationGuardActive) {
-                        val actionText = when {
-                            !bgProtection.hasCoarseLocation -> "去授予「大致位置」权限"
-                            !bgProtection.hasBackgroundLocation -> "去将位置权限设为「始终允许」（关键）"
-                            !bgProtection.systemLocationEnabled -> "去开启手机「位置信息」开关"
-                            else -> "重新检查定位保护状态"
-                        }
-                        OutlinedButton(
-                            onClick = onRequestLocationGuardPermission,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text(actionText, fontSize = 12.sp)
-                        }
-                        if (bgProtection.hasCoarseLocation && !bgProtection.hasBackgroundLocation) {
-                            TextButton(
-                                onClick = { PermissionGuardHelper.openAppDetailsSettings(context) },
-                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
-                            ) {
-                                Text("若未弹出选项，点此进应用详情 → 权限管理 → 位置信息 → 始终允许 →", fontSize = 11.sp)
-                            }
-                        }
-                    }
-
-                    Text(
-                        text = buildString {
-                            append("说明：开启任意一项后将自动持有轻量 CPU 唤醒锁防息屏冻结")
-                            if (bgProtection.wakeLockHeld) append("（唤醒锁运行中）")
-                            append("；可能略微增加极少量耗电，关闭开关后立即彻底释放全部资源。")
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(MaterialTheme.colorScheme.surfaceVariant)
-                            .padding(10.dp)
-                    )
-                }
-            }
-        }
-
-        // 2.3 Accessibility Drop Blackbox Diagnostics (Kernel ExitReasons + Live Lifecycle Timeline)
-        item {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(18.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-            ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(TealPrimary.copy(alpha = 0.08f))
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "为什么要开 Shizuku？（双重系统级保障）",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = TealPrimary
+                        )
+                        Text(
+                            text = "• ① 配一次永久生效（断 Wi-Fi / 关 Shizuku / 重启手机均保留）：永久授予无障碍自愈权限与系统白名单，断开后打开应用或系统唤醒即自动写回重连，再也不用进系统设置重开。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "• ② 划掉后台 15 秒自动拉活：独立看门狗跑在 Shizuku 进程里，哪怕单卡上滑彻底划掉自动记账，15 秒内也能自动把服务和无障碍全部拉回来（仅启动 Shizuku 时需连 10 秒 Wi-Fi，启动后立刻可断 Wi-Fi 出门，手机不重启一直有效）。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+
+                    if (shizukuState.writeSecureSettingsGranted) {
+                        Text(
+                            text = "✓ 已获得 WRITE_SECURE_SETTINGS 永久自愈权限（重启手机、关闭 Wi-Fi 后依然永久有效）",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = IncomeGreen,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+
+                    if (shizukuState.statusDetail.isNotBlank()) {
+                        Text(
+                            text = shizukuState.statusDetail,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TealPrimary
+                        )
+                    }
+
+                    when (shizukuState.availability) {
+                        ShizukuAvailability.NOT_INSTALLED -> {
                             Text(
-                                text = "无障碍掉线黑匣子诊断（排查被关原因）",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Text(
-                                text = "记录系统内核真实杀进程原因（ExitReasons）与无障碍断开时间线，划掉后台再打开即可复制发我精准定位",
+                                text = "免电脑 3 步开启：① 安装官方开源 Shizuku → ② 开发者选项开「无线调试」并在 Shizuku 内配对启动 → ③ 回到本页点一键授权即可。",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Button(
-                            onClick = {
-                                val report = AccessibilityBlackboxLogger.buildFullDiagnosticReport(context)
-                                blackboxReport = report
-                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                cm?.setPrimaryClip(ClipData.newPlainText("autoledger_a11y_blackbox", report))
-                                viewModel.showToastMessage("已复制完整无障碍掉线黑匣子诊断报告")
-                            },
-                            modifier = Modifier.weight(1f),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
-                        ) {
-                            Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("一键复制诊断报告", fontSize = 12.sp)
-                        }
-                        OutlinedButton(
-                            onClick = {
-                                blackboxReport = AccessibilityBlackboxLogger.buildFullDiagnosticReport(context)
-                                showBlackboxPreview = !showBlackboxPreview
-                            },
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
-                        ) {
-                            Text(if (showBlackboxPreview) "收起预览" else "查看详情", fontSize = 12.sp)
-                        }
-                    }
-
-                    if (showBlackboxPreview) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.End
-                        ) {
-                            TextButton(
-                                onClick = {
-                                    blackboxReport = AccessibilityBlackboxLogger.buildFullDiagnosticReport(context)
-                                    viewModel.showToastMessage("已刷新黑匣子诊断报告")
-                                },
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
-                            ) {
-                                Text("刷新", fontSize = 12.sp)
-                            }
-                            TextButton(
-                                onClick = {
-                                    AccessibilityBlackboxLogger.clear(context)
-                                    blackboxReport = AccessibilityBlackboxLogger.buildFullDiagnosticReport(context)
-                                    viewModel.showToastMessage("已清空黑匣子历史轨迹")
-                                },
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
-                            ) {
-                                Text("清空轨迹", fontSize = 12.sp, color = ExpenseRed)
-                            }
-                        }
-                        SelectionContainer {
-                            Text(
-                                text = blackboxReport,
-                                fontSize = 11.sp,
-                                lineHeight = 16.sp,
-                                color = MaterialTheme.colorScheme.onSurface,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(10.dp))
                                     .background(MaterialTheme.colorScheme.surfaceVariant)
                                     .padding(10.dp)
                             )
-                        }
-                    }
-                }
-            }
-        }
-
-        // 2.5 Shizuku Non-Root Super Keep-Alive & Daemon Watchdog Card
-        item {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(18.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-            ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    val badgeText = when {
-                        shizukuState.daemonWatchdogRunning -> "守护运行中"
-                        shizukuState.availability == ShizukuAvailability.READY -> "已授权"
-                        shizukuState.availability == ShizukuAvailability.PERMISSION_REQUIRED -> "待授权"
-                        shizukuState.availability == ShizukuAvailability.NOT_RUNNING -> "未启动"
-                        else -> "未安装"
-                    }
-                    val badgeColor = when {
-                        shizukuState.daemonWatchdogRunning || shizukuState.availability == ShizukuAvailability.READY -> IncomeGreen
-                        shizukuState.availability == ShizukuAvailability.PERMISSION_REQUIRED -> WarningAmber
-                        else -> MaterialTheme.colorScheme.onSurfaceVariant
-                    }
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { showShizukuCard = !showShizukuCard },
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text("进阶：Shizuku 守护（需 Wi-Fi，可选）", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = badgeText,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = badgeColor,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(badgeColor.copy(alpha = 0.12f))
-                                        .padding(horizontal = 6.dp, vertical = 2.dp)
-                                )
-                            }
-                            if (!showShizukuCard) {
-                                Text(
-                                    text = "日常不连 Wi-Fi 无需开启，使用上方「多任务加锁 + 自启动 + 省电无限制」即可；点此展开",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
+                            Button(
+                                onClick = { ShizukuGuardManager.openShizukuDownloadPage(context) },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("前往下载 Shizuku（官方开源）")
                             }
                         }
-                        TextButton(onClick = { showShizukuCard = !showShizukuCard }) {
-                            Text(if (showShizukuCard) "收起" else "展开", fontSize = 12.sp)
+                        ShizukuAvailability.NOT_RUNNING -> {
+                            Button(
+                                onClick = {
+                                    if (!ShizukuGuardManager.openShizukuApp(context)) {
+                                        ShizukuGuardManager.openShizukuDownloadPage(context)
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("打开 Shizuku（连 Wi-Fi 启动一次即可）")
+                            }
                         }
-                    }
-
-                    if (showShizukuCard) {
-                        Text(
-                            text = "手机无线调试启动 Shizuku 后，一键授予永久无障碍自愈权限 + 启动独立进程看门狗；哪怕误清后台也能 15 秒内自动拉活！",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-
-                        if (shizukuState.writeSecureSettingsGranted) {
-                            Text(
-                                text = "✓ 已获得 WRITE_SECURE_SETTINGS 永久自愈权限（重启手机依然生效，可自动拉起被杀的无障碍服务）",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = IncomeGreen,
-                                fontWeight = FontWeight.Medium
-                            )
+                        ShizukuAvailability.PERMISSION_REQUIRED -> {
+                            Button(
+                                onClick = { viewModel.requestShizukuPermission() },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("一键授权 Shizuku 并开启防掉线守护")
+                            }
                         }
-
-                        if (shizukuState.statusDetail.isNotBlank()) {
-                            Text(
-                                text = shizukuState.statusDetail,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = TealPrimary
-                            )
-                        }
-
-                        when (shizukuState.availability) {
-                            ShizukuAvailability.NOT_INSTALLED -> {
-                                Text(
-                                    text = "免电脑 3 步开启：① 安装 Shizuku → ② 系统开发者选项开「无线调试」并在 Shizuku 内配对启动 → ③ 回到本页点一键授权。",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(MaterialTheme.colorScheme.surfaceVariant)
-                                        .padding(10.dp)
-                                )
+                        ShizukuAvailability.READY -> {
+                            Button(
+                                onClick = { viewModel.activateShizukuSuperGuard(enableDaemon = true) },
+                                enabled = !shizukuState.isBusy,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                if (shizukuState.isBusy) {
+                                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = Color.White)
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("正在注入永久自愈权限与白名单...")
+                                } else {
+                                    Text(
+                                        if (shizukuState.daemonWatchdogRunning) "重新校准白名单与无障碍/通知连接"
+                                        else "一键注入永久自愈权限 + 开启 15 秒独立守护"
+                                    )
+                                }
+                            }
+                            if (shizukuState.daemonWatchdogRunning) {
                                 OutlinedButton(
-                                    onClick = { ShizukuGuardManager.openShizukuDownloadPage(context) },
+                                    onClick = { viewModel.stopShizukuDaemon() },
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
-                                    Text("前往下载 Shizuku（官方开源）")
-                                }
-                            }
-                            ShizukuAvailability.NOT_RUNNING -> {
-                                Button(
-                                    onClick = {
-                                        if (!ShizukuGuardManager.openShizukuApp(context)) {
-                                            ShizukuGuardManager.openShizukuDownloadPage(context)
-                                        }
-                                    },
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Text("打开 Shizuku（通过无线调试启动）")
-                                }
-                            }
-                            ShizukuAvailability.PERMISSION_REQUIRED -> {
-                                Button(
-                                    onClick = { viewModel.requestShizukuPermission() },
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Text("一键授权 Shizuku 并开启防掉线守护")
-                                }
-                            }
-                            ShizukuAvailability.READY -> {
-                                Button(
-                                    onClick = { viewModel.activateShizukuSuperGuard(enableDaemon = true) },
-                                    enabled = !shizukuState.isBusy,
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    if (shizukuState.isBusy) {
-                                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = Color.White)
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Text("正在注入保活白名单...")
-                                    } else {
-                                        Text(
-                                            if (shizukuState.daemonWatchdogRunning) "重新校准白名单与无障碍/通知连接"
-                                            else "一键注入永久保活 + 开启 15 秒独立守护"
-                                        )
-                                    }
-                                }
-                                if (shizukuState.daemonWatchdogRunning) {
-                                    OutlinedButton(
-                                        onClick = { viewModel.stopShizukuDaemon() },
-                                        modifier = Modifier.fillMaxWidth()
-                                    ) {
-                                        Text("停止 Shizuku 独立看门狗")
-                                    }
+                                    Text("停止 Shizuku 独立看门狗（保留永久自愈权限）")
                                 }
                             }
                         }
                     }
+
+                    HorizontalDivider()
+
+                    SettingToggleRow(
+                        title = "隐藏最近任务卡片（配合 Shizuku 双保险）",
+                        subtitle = "开启后退出不在多任务列表显示，顺手清后台划不到它；手机重启未开 Shizuku 时同样防误划",
+                        checked = settings.excludeFromRecents,
+                        onCheckedChange = { viewModel.toggleExcludeFromRecents(it) }
+                    )
                 }
             }
         }
@@ -1065,14 +768,8 @@ fun GuardCenterScreen(
                         onCheckedChange = { viewModel.toggleSmsCapture(it) }
                     )
                     SettingToggleRow(
-                        title = "隐藏最近任务卡片（强力防清后台）",
-                        subtitle = "开启后本应用不在多任务列表显示，一键清理后台不会误杀自动记账",
-                        checked = settings.excludeFromRecents,
-                        onCheckedChange = { viewModel.toggleExcludeFromRecents(it) }
-                    )
-                    SettingToggleRow(
                         title = "前台守护保活服务",
-                        subtitle = "在通知栏常驻显示今日记账，并支持清后台自动拉活",
+                        subtitle = "在通知栏常驻显示今日记账状态条",
                         checked = settings.foregroundGuardEnabled,
                         onCheckedChange = { viewModel.toggleForegroundGuard(it) }
                     )

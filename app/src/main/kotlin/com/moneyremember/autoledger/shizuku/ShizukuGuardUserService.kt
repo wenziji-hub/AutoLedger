@@ -158,13 +158,13 @@ class ShizukuGuardUserService : IShizukuGuardService.Stub {
             val joined = existing.joinToString(":")
             execShell("settings put secure enabled_accessibility_services '$joined'")
         } else if (forceRebind) {
-            // Cycle out -> wait 150ms -> put back to jolt AccessibilityManagerService out of zombie state
+            // Cycle out -> wait 1,000ms -> put back so HyperOS AccessibilityManagerService reliably observes both transitions
             val withoutSelf = existing.filterNot {
                 it.equals(a11yComponent, ignoreCase = true) || it.equals(shortComp, ignoreCase = true)
             }
             execShell("settings put secure enabled_accessibility_services '${withoutSelf.joinToString(":")}'")
             try {
-                Thread.sleep(150L)
+                Thread.sleep(1_000L)
             } catch (_: InterruptedException) {
                 // ignore
             }

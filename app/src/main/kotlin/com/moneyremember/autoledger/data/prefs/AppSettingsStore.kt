@@ -21,8 +21,6 @@ data class AppSettings(
     val kindaFallbackOcrEnabled: Boolean = true,
     val walletDetailSyncEnabled: Boolean = false,
     val foregroundGuardEnabled: Boolean = true,
-    val silentAudioGuardEnabled: Boolean = false,
-    val locationGuardEnabled: Boolean = false,
     val excludeFromRecents: Boolean = false,
     val debugVerboseCaptureLog: Boolean = false,
     val monthlyBudgetCents: Long = 300_000L,
@@ -51,8 +49,6 @@ class AppSettingsStore(private val context: Context) {
         val KINDA_FALLBACK_OCR = booleanPreferencesKey("kinda_fallback_ocr_enabled")
         val WALLET_DETAIL_SYNC = booleanPreferencesKey("wallet_detail_sync_enabled")
         val FOREGROUND_GUARD = booleanPreferencesKey("foreground_guard_enabled")
-        val SILENT_AUDIO_GUARD = booleanPreferencesKey("silent_audio_guard_enabled")
-        val LOCATION_GUARD = booleanPreferencesKey("location_guard_enabled")
         val EXCLUDE_FROM_RECENTS = booleanPreferencesKey("exclude_from_recents")
         val DEBUG_VERBOSE_LOG = booleanPreferencesKey("debug_verbose_capture_log")
         val MONTHLY_BUDGET_CENTS = longPreferencesKey("monthly_budget_cents")
@@ -82,8 +78,6 @@ class AppSettingsStore(private val context: Context) {
             kindaFallbackOcrEnabled = prefs[Keys.KINDA_FALLBACK_OCR] ?: true,
             walletDetailSyncEnabled = prefs[Keys.WALLET_DETAIL_SYNC] ?: false,
             foregroundGuardEnabled = prefs[Keys.FOREGROUND_GUARD] ?: true,
-            silentAudioGuardEnabled = prefs[Keys.SILENT_AUDIO_GUARD] ?: false,
-            locationGuardEnabled = prefs[Keys.LOCATION_GUARD] ?: false,
             excludeFromRecents = prefs[Keys.EXCLUDE_FROM_RECENTS] ?: false,
             debugVerboseCaptureLog = prefs[Keys.DEBUG_VERBOSE_LOG] ?: false,
             monthlyBudgetCents = prefs[Keys.MONTHLY_BUDGET_CENTS] ?: 300_000L,
@@ -127,14 +121,6 @@ class AppSettingsStore(private val context: Context) {
 
     suspend fun setForegroundGuardEnabled(enabled: Boolean) {
         context.settingsDataStore.edit { it[Keys.FOREGROUND_GUARD] = enabled }
-    }
-
-    suspend fun setSilentAudioGuardEnabled(enabled: Boolean) {
-        context.settingsDataStore.edit { it[Keys.SILENT_AUDIO_GUARD] = enabled }
-    }
-
-    suspend fun setLocationGuardEnabled(enabled: Boolean) {
-        context.settingsDataStore.edit { it[Keys.LOCATION_GUARD] = enabled }
     }
 
     suspend fun setExcludeFromRecents(excluded: Boolean) {

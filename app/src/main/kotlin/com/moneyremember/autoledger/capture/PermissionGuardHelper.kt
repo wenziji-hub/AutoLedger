@@ -205,14 +205,6 @@ object PermissionGuardHelper {
         runCatching { context.startActivity(fallback) }
     }
 
-    fun openLocationSourceSettings(context: Context) {
-        val intent = Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        runCatching { context.startActivity(intent) }.onFailure {
-            openAppDetailsSettings(context)
-        }
-    }
-
     /**
      * Ported from dsh-Go's VendorSettings (Switch.POPUP):
      * Opens Xiaomi / HyperOS per-app "其他权限" (后台弹出界面 / 锁屏显示 / 悬浮窗) directly.
@@ -346,17 +338,17 @@ object PermissionGuardHelper {
         val brand = "${Build.MANUFACTURER} ${Build.BRAND}".lowercase()
         return when {
             brand.contains("xiaomi") || brand.contains("redmi") || brand.contains("poco") ->
-                "小米/HyperOS 防清后台不断线（免 Wi-Fi / 免 Root）：1) 开启下方「防清后台增强保护（静音音频 / 低功耗定位）」；2) 点「① 自启动」开启 + 点「② 省电无限制」设为无限制；3) 多任务页长按卡片加锁。"
+                "小米/澎湃 OS 彻底防掉无障碍：强烈推荐配置下方「Shizuku 永久防掉守护」（配一次永久生效，划后台 15 秒自动拉活）+ 开启「隐藏最近任务卡片」+ 下方「① 自启动」与「② 省电无限制」。"
             brand.contains("huawei") || brand.contains("honor") ->
-                "华为/荣耀防清后台建议：1) 开启下方「防清后台增强保护」；2) 点「开启自启动」→ 关闭自动管理，手动全开「允许自启动、允许关联启动、允许后台活动」。"
+                "华为/荣耀防清后台建议：推荐配置下方「Shizuku 永久防掉守护」+ 点「开启自启动」手动全开「允许自启动、允许关联启动、允许后台活动」。"
             brand.contains("oppo") || brand.contains("oneplus") || brand.contains("realme") ->
-                "OPPO/一加/真我防清后台建议：1) 开启下方「防清后台增强保护」；2) 应用详情 → 耗电管理 → 开启「允许完全后台行为」与「允许自启动」。"
+                "OPPO/一加/真我防清后台建议：推荐配置下方「Shizuku 永久防掉守护」+ 应用详情开启「允许完全后台行为」与「允许自启动」。"
             brand.contains("vivo") || brand.contains("iqoo") ->
-                "vivo/iQOO 防清后台建议：1) 开启下方「防清后台增强保护」；2) 点「开启自启动」允许后台高耗电与自启动。"
+                "vivo/iQOO 防清后台建议：推荐配置下方「Shizuku 永久防掉守护」+ 点「开启自启动」允许后台高耗电与自启动。"
             brand.contains("samsung") ->
-                "三星防清后台建议：1) 开启下方「防清后台增强保护」；2) 电池 → 后台使用限制 → 将「自动记账」加入「永不休眠」。"
+                "三星防清后台建议：推荐配置下方「Shizuku 永久防掉守护」+ 电池「永不休眠」。"
             else ->
-                "防清后台建议：开启下方「防清后台增强保护」+「自启动」+「忽略电池优化」，一键清理后台时将大幅降低无障碍被杀概率。"
+                "彻底防掉无障碍建议：配置下方「Shizuku 永久防掉守护」+ 开启「隐藏最近任务卡片」+「自启动」与「忽略电池优化」。"
         }
     }
 }

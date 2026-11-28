@@ -5,9 +5,7 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.moneyremember.autoledger.AutoLedgerApp
-import com.moneyremember.autoledger.capture.ApproximateBackgroundLocation
 import com.moneyremember.autoledger.capture.AutoLedgerAccessibilityService
-import com.moneyremember.autoledger.capture.BackgroundProtectionStatus
 import com.moneyremember.autoledger.capture.CaptureGuardService
 import com.moneyremember.autoledger.capture.CaptureHealthStatus
 import com.moneyremember.autoledger.capture.PaymentNotificationListenerService
@@ -104,7 +102,6 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
 
     val updateState: StateFlow<UpdateUiState> = updateManager.state
     val shizukuState: StateFlow<ShizukuGuardUiState> = ShizukuGuardManager.state
-    val backgroundProtectionStatus: StateFlow<BackgroundProtectionStatus> = CaptureGuardService.protectionStatus
 
     val settings: StateFlow<AppSettings> = settingsStore.settingsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AppSettings())
@@ -171,69 +168,7 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
 
     fun refreshHealthStatus() {
         ShizukuGuardManager.refreshState(app)
-        CaptureGuardService.refreshProtection(app)
         _healthRefreshTick.value += 1L
-    }
-
-    fun refreshBackgroundProtection() {
-        viewModelScope.launch {
-            val s = settingsStore.current()
-            if ((s.silentAudioGuardEnabled || s.locationGuardEnabled) && !CaptureGuardService.isRunning) {
-                if (!s.foregroundGuardEnabled) {
-                    settingsStore.setForegroundGuardEnabled(true)
-                }
-                CaptureGuardService.start(app)
-            }
-            CaptureGuardService.refreshProtection(
-                app,
-                silentAudioEnabled = s.silentAudioGuardEnabled,
-                locationGuardEnabled = s.locationGuardEnabled
-            )
-            _healthRefreshTick.value += 1L
-        }
-    }
-
-    fun toggleSilentAudioGuard(enabled: Boolean) {
-        viewModelScope.launch {
-            settingsStore.setSilentAudioGuardEnabled(enabled)
-            if (enabled) {
-                if (!settingsStore.current().foregroundGuardEnabled) {
-                    settingsStore.setForegroundGuardEnabled(true)
-                }
-                if (!CaptureGuardService.isRunning) {
-                    CaptureGuardService.start(app)
-                }
-            }
-            CaptureGuardService.refreshProtection(app, silentAudioEnabled = enabled)
-            _statusBanner.value = if (enabled) {
-                "已开启静音音频防杀保护（免权限、不打断音乐与通话）"
-            } else {
-                "已关闭静音音频防杀保护并释放音频轨"
-            }
-        }
-    }
-
-    fun toggleLocationGuard(enabled: Boolean) {
-        viewModelScope.launch {
-            settingsStore.setLocationGuardEnabled(enabled)
-            if (enabled) {
-                if (!settingsStore.current().foregroundGuardEnabled) {
-                    settingsStore.setForegroundGuardEnabled(true)
-                }
-                if (!CaptureGuardService.isRunning) {
-                    CaptureGuardService.start(app)
-                }
-            }
-            CaptureGuardService.refreshProtection(app, locationGuardEnabled = enabled)
-            _statusBanner.value = when {
-                !enabled -> "已关闭后台低功耗定位保护并释放位置订阅"
-                !ApproximateBackgroundLocation.hasBackgroundLocation(app) ->
-                    "请在系统权限弹窗中将位置权限设为「始终允许」以激活最强防杀"
-                !ApproximateBackgroundLocation.isSystemLocationEnabled(app) ->
-                    "请打开手机顶部「位置信息」开关以激活后台低功耗定位保护"
-                else -> "已开启后台低功耗定位防杀保护（零 GPS、绝不读取坐标）"
-            }
-        }
     }
 
     fun requestShizukuPermission() {

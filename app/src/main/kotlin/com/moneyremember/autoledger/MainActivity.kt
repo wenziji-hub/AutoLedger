@@ -12,6 +12,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -42,8 +43,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
-import com.moneyremember.autoledger.capture.AccessibilityBlackboxLogger
-import com.moneyremember.autoledger.capture.ApproximateBackgroundLocation
+import com.moneyremember.autoledger.capture.AutoLedgerAccessibilityService
 import com.moneyremember.autoledger.capture.CaptureGuardService
 import com.moneyremember.autoledger.capture.PaymentNotificationListenerService
 import com.moneyremember.autoledger.capture.PermissionGuardHelper
@@ -108,11 +108,16 @@ class MainActivity : ComponentActivity() {
             if (s.autoCaptureEnabled && s.foregroundGuardEnabled) {
                 CaptureGuardService.start(this@MainActivity)
             }
-            CaptureGuardService.refreshProtection(
-                this@MainActivity,
-                silentAudioEnabled = s.silentAudioGuardEnabled,
-                locationGuardEnabled = s.locationGuardEnabled
-            )
+            if (s.autoCaptureEnabled &&
+                !AutoLedgerAccessibilityService.isConnected.value &&
+                ShizukuGuardManager.isWriteSecureSettingsGranted(this@MainActivity)
+            ) {
+                lifecycleScope.launch(Dispatchers.IO) {
+                    if (PermissionGuardHelper.tryAutoRestoreAccessibilityIfPermitted(this@MainActivity)) {
+                        viewModel.refreshHealthStatus()
+                    }
+                }
+            }
         }
     }
 
@@ -128,15 +133,6 @@ class MainActivity : ComponentActivity() {
             applyExcludeFromRecents(true)
         }
         super.onStop()
-    }
-
-    override fun onDestroy() {
-        AccessibilityBlackboxLogger.log(
-            this,
-            "MAIN_ACTIVITY_DESTROY",
-            "isFinishing=$isFinishing changingConfig=$isChangingConfigurations"
-        )
-        super.onDestroy()
     }
 
     private fun applyExcludeFromRecents(exclude: Boolean) {
@@ -194,29 +190,6 @@ private fun AutoLedgerMainShell(viewModel: LedgerViewModel) {
         contract = ActivityResultContracts.RequestPermission()
     ) { viewModel.refreshHealthStatus() }
 
-    val context = androidx.compose.ui.platform.LocalContext.current
-
-    val backgroundLocationPermLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) {
-        viewModel.refreshBackgroundProtection()
-    }
-
-    val coarseLocationPermLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        viewModel.refreshBackgroundProtection()
-        if (granted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-            !ApproximateBackgroundLocation.hasBackgroundLocation(context)
-        ) {
-            runCatching {
-                backgroundLocationPermLauncher.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
-            }.onFailure {
-                PermissionGuardHelper.openAppDetailsSettings(context)
-            }
-        }
-    }
-
     val csvPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -256,27 +229,6 @@ private fun AutoLedgerMainShell(viewModel: LedgerViewModel) {
                 onRequestNotificationPermission = {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                    }
-                },
-                onRequestLocationGuardPermission = {
-                    when {
-                        !ApproximateBackgroundLocation.hasCoarseLocation(context) -> {
-                            coarseLocationPermLauncher.launch(Manifest.permission.ACCESS_COARSE_LOCATION)
-                        }
-                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-                            !ApproximateBackgroundLocation.hasBackgroundLocation(context) -> {
-                            runCatching {
-                                backgroundLocationPermLauncher.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
-                            }.onFailure {
-                                PermissionGuardHelper.openAppDetailsSettings(context)
-                            }
-                        }
-                        !ApproximateBackgroundLocation.isSystemLocationEnabled(context) -> {
-                            PermissionGuardHelper.openLocationSourceSettings(context)
-                        }
-                        else -> {
-                            viewModel.refreshBackgroundProtection()
-                        }
                     }
                 },
                 onPickOfficialBillCsv = {
