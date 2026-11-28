@@ -301,10 +301,10 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
                     }
                     isKindaOcrWhitelistedActivity(effectiveClass) -> {
                         mainHandler.postDelayed({ scanVisibleWindows(pkg, effectiveClass, null) }, 180L)
-                        mainHandler.postDelayed({ scanVisibleWindows(pkg, effectiveClass, null) }, 650L)
+                        mainHandler.postDelayed({ scanVisibleWindows(pkg, effectiveClass, null) }, 520L)
                         mainHandler.postDelayed({ scanVisibleWindows(pkg, effectiveClass, null) }, 1350L)
-                        mainHandler.postDelayed({ requestSurgicalKindaOcr(effectiveClass) }, 420L)
-                        mainHandler.postDelayed({ requestSurgicalKindaOcr(effectiveClass) }, 1180L)
+                        mainHandler.postDelayed({ requestSurgicalKindaOcr(effectiveClass) }, 580L)
+                        mainHandler.postDelayed({ requestSurgicalKindaOcr(effectiveClass) }, 1300L)
                     }
                     isWeChatAsyncPayOrWalletActivity(effectiveClass) -> {
                         mainHandler.postDelayed({ scanVisibleWindows(pkg, effectiveClass, null) }, 220L)
@@ -592,7 +592,7 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
             },
             onResult = { positionedLines ->
                 // Once screenshot was taken on the whitelisted Kinda Activity, deliver recognized lines even if
-                // user already tapped "完成" during ML Kit inference (~300-400ms)!
+                // user already tapped "完成" during PaddleOCR PP-OCRv4 inference (~200-350ms)!
                 if (positionedLines.size >= 2) {
                     coordinator.onKindaOcrTextsCaptured(
                         activityClass = expectedActivityClass,

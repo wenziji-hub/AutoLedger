@@ -558,6 +558,8 @@ class CaptureCoordinator(
 
     fun onKindaOcrSkippedOrFailed(activityClass: String, reason: String) {
         val isHardError = reason.startsWith("takeScreenshot_failed") ||
+            reason.startsWith("ppocr_error") ||
+            reason.startsWith("ort_error") ||
             reason.startsWith("mlkit_error") ||
             reason.startsWith("exception") ||
             reason.startsWith("invoke_error")
@@ -576,6 +578,8 @@ class CaptureCoordinator(
                     "无障碍截屏能力未激活(code=2)：请在系统无障碍中关闭再重开本服务"
                 reason.startsWith("takeScreenshot_failed") ->
                     "系统截屏受限($reason)"
+                reason.startsWith("ppocr_error") || reason.startsWith("ort_error") ->
+                    "PaddleOCR 离线引擎异常($reason)"
                 else ->
                     "Kinda精准兜底未执行($reason)"
             }

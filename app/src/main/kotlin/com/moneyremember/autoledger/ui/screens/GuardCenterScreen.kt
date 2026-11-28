@@ -745,7 +745,7 @@ fun GuardCenterScreen(
                         subtitle = if (health.needsAccessibilityReenableForScreenshot) {
                             "升级后需在系统无障碍中关闭再重开一次本服务，以激活加密页精准截屏兜底"
                         } else {
-                            "仅在微信支付结果页无障碍节点为空时启用，自动裁剪顶部灵动岛，绝不扫描聊天窗"
+                            "已升级为 PaddleOCR PP-OCRv4 离线简体中文引擎（空闲60秒自动释放内存），仅在微信支付结果页无障碍节点为空时启用，绝不扫描聊天窗"
                         },
                         checked = settings.kindaFallbackOcrEnabled,
                         onCheckedChange = { viewModel.toggleKindaFallbackOcr(it) }

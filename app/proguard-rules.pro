@@ -9,16 +9,12 @@
 -keep class net.lingala.zip4j.** { *; }
 -dontwarn net.lingala.zip4j.**
 
-# Keep ML Kit offline Chinese OCR and native JNI bindings
--keep class com.google.mlkit.** { *; }
--keep class com.google.android.gms.internal.** { *; }
--keep class com.google.android.libraries.vision.** { *; }
+# Keep ONNX Runtime Java/JNI bindings for offline PaddleOCR PP-OCRv4
+-keep class ai.onnxruntime.** { *; }
 -keepclasseswithmembernames class * {
     native <methods>;
 }
--dontwarn com.google.mlkit.**
--dontwarn com.google.android.gms.**
--dontwarn com.google.android.libraries.vision.**
+-dontwarn ai.onnxruntime.**
 
 # Keep Shizuku API, Provider, AIDL interface, and remote UserService constructors
 -keep class rikka.shizuku.** { *; }
