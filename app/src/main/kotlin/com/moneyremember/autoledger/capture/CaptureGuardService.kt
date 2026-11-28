@@ -145,6 +145,7 @@ class CaptureGuardService : Service() {
         if (userExplicitlyStopped) return
         if (!PaymentNotificationListenerService.isConnected.value) {
             PaymentNotificationListenerService.ensureBoundOrRevive(applicationContext, forceToggle = false)
+            PermissionGuardHelper.tryAutoRestoreNotificationListenerIfPermitted(applicationContext)
         }
         if (!AutoLedgerAccessibilityService.isConnected.value) {
             PermissionGuardHelper.tryAutoRestoreAccessibilityIfPermitted(applicationContext)

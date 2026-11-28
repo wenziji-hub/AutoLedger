@@ -108,13 +108,21 @@ class MainActivity : ComponentActivity() {
             if (s.autoCaptureEnabled && s.foregroundGuardEnabled) {
                 CaptureGuardService.start(this@MainActivity)
             }
-            if (s.autoCaptureEnabled &&
-                !AutoLedgerAccessibilityService.isConnected.value &&
-                ShizukuGuardManager.isWriteSecureSettingsGranted(this@MainActivity)
-            ) {
-                lifecycleScope.launch(Dispatchers.IO) {
-                    if (PermissionGuardHelper.tryAutoRestoreAccessibilityIfPermitted(this@MainActivity)) {
-                        viewModel.refreshHealthStatus()
+            if (s.autoCaptureEnabled && ShizukuGuardManager.isWriteSecureSettingsGranted(this@MainActivity)) {
+                val needA11y = !AutoLedgerAccessibilityService.isConnected.value
+                val needNotif = !PaymentNotificationListenerService.isConnected.value
+                if (needA11y || needNotif) {
+                    lifecycleScope.launch(Dispatchers.IO) {
+                        var restored = false
+                        if (needA11y) {
+                            restored = PermissionGuardHelper.tryAutoRestoreAccessibilityIfPermitted(this@MainActivity) || restored
+                        }
+                        if (needNotif) {
+                            restored = PermissionGuardHelper.tryAutoRestoreNotificationListenerIfPermitted(this@MainActivity) || restored
+                        }
+                        if (restored) {
+                            viewModel.refreshHealthStatus()
+                        }
                     }
                 }
             }

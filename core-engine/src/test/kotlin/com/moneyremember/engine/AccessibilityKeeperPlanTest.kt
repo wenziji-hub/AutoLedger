@@ -1,8 +1,10 @@
 package com.moneyremember.engine
 
 import com.moneyremember.engine.guard.AccessibilityKeeperPlan
+import com.moneyremember.engine.guard.ShizukuServiceDumpParser
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
@@ -85,5 +87,32 @@ class AccessibilityKeeperPlanTest {
         assertEquals(AccessibilityKeeperPlan.Step.ADD, plan.next(true, true, "", false, 71_000L))
         assertEquals(AccessibilityKeeperPlan.Step.NONE, plan.next(true, true, "", false, 75_000L))
         assertEquals(AccessibilityKeeperPlan.Step.ADD, plan.next(true, true, "", false, 76_000L))
+    }
+
+    @Test
+    fun `ShizukuServiceDumpParser distinguishes bound, zombie-missing, and unreadable dumpsys output`() {
+        val activeDump = """
+            ACTIVITY MANAGER SERVICES (dumpsys activity services)
+              User 0 active services:
+              * ServiceRecord{a1b2c3 u0 com.moneyremember.autoledger/.capture.CaptureGuardService}
+                app=ProcessRecord{1111 29618:com.moneyremember.autoledger/u0a350}
+                isForeground=true
+              * ServiceRecord{d4e5f6 u0 com.moneyremember.autoledger/.capture.PaymentNotificationListenerService}
+                app=ProcessRecord{1111 29618:com.moneyremember.autoledger/u0a350}
+                Bindings:
+                * IntentBindRecord{999}:
+                  hasBound=true
+                  * Client AppBindRecord{888}:
+                    * ConnectionRecord{777 u0 CR FGS com.moneyremember.autoledger/.capture.PaymentNotificationListenerService}
+        """.trimIndent()
+
+        assertEquals(true, ShizukuServiceDumpParser.isServiceActivelyBound(activeDump, "PaymentNotificationListenerService"))
+        assertEquals(false, ShizukuServiceDumpParser.isServiceActivelyBound(activeDump, "AutoLedgerAccessibilityService"))
+
+        val nothingDump = "ACTIVITY MANAGER SERVICES (dumpsys activity services)\n  (nothing)\n"
+        assertEquals(false, ShizukuServiceDumpParser.isServiceActivelyBound(nothingDump, "PaymentNotificationListenerService"))
+
+        val emptyDump = ""
+        assertNull(ShizukuServiceDumpParser.isServiceActivelyBound(emptyDump, "PaymentNotificationListenerService"))
     }
 }

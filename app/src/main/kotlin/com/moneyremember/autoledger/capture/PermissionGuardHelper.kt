@@ -250,6 +250,53 @@ object PermissionGuardHelper {
     @Volatile
     private var keeperPlan: AccessibilityKeeperPlan? = null
 
+    @Volatile
+    private var lastNotifSecureCycleAtMillis: Long = 0L
+
+    /**
+     * When `WRITE_SECURE_SETTINGS` is held (granted once via Shizuku, persists permanently offline)
+     * and NotificationListener is enabled in system settings yet detached (zombie after swipe-away),
+     * cycles our entry in `enabled_notification_listeners` (350ms gap) so `NotificationManagerService`
+     * cleanly re-binds without toggling PackageManager components or disturbing Accessibility.
+     */
+    @Synchronized
+    fun tryAutoRestoreNotificationListenerIfPermitted(context: Context): Boolean {
+        val appCtx = context.applicationContext
+        if (PaymentNotificationListenerService.isConnected.value) return false
+        val granted = ContextCompat.checkSelfPermission(
+            appCtx,
+            Manifest.permission.WRITE_SECURE_SETTINGS
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!granted) return false
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastNotifSecureCycleAtMillis < 30_000L) return false
+
+        val settingKey = "enabled_notification_listeners"
+        val current = runCatching {
+            Settings.Secure.getString(appCtx.contentResolver, settingKey)
+        }.getOrNull().orEmpty()
+        val entries = current.split(':').map { it.trim() }.filter { it.isNotEmpty() }
+        val fullComp = "${appCtx.packageName}/${PaymentNotificationListenerService::class.java.name}"
+        val shortComp = "${appCtx.packageName}/.capture.PaymentNotificationListenerService"
+        val isListed = entries.any { it.equals(fullComp, ignoreCase = true) || it.equals(shortComp, ignoreCase = true) }
+        if (!isListed) return false
+
+        lastNotifSecureCycleAtMillis = now
+        return runCatching {
+            val withoutMe = entries.filterNot {
+                it.equals(fullComp, ignoreCase = true) || it.equals(shortComp, ignoreCase = true)
+            }
+            Settings.Secure.putString(appCtx.contentResolver, settingKey, withoutMe.joinToString(":"))
+            SystemClock.sleep(350L)
+            val latest = Settings.Secure.getString(appCtx.contentResolver, settingKey).orEmpty()
+                .split(':').map { it.trim() }.filter { it.isNotEmpty() }
+                .filterNot { it.equals(fullComp, ignoreCase = true) || it.equals(shortComp, ignoreCase = true) }
+            Settings.Secure.putString(appCtx.contentResolver, settingKey, (latest + fullComp).joinToString(":"))
+            PaymentNotificationListenerService.requestRebindSafe(appCtx)
+            true
+        }.getOrDefault(false)
+    }
+
     /**
      * Ported from dsh-Go's `A11yKeeper`:
      * If `android.permission.WRITE_SECURE_SETTINGS` has been granted (one-time via PC ADB or Shizuku,

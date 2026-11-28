@@ -3,6 +3,7 @@ package com.moneyremember.autoledger.shizuku
 import android.content.Context
 import android.os.Process
 import androidx.annotation.Keep
+import com.moneyremember.engine.guard.ShizukuServiceDumpParser
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.util.concurrent.TimeUnit
@@ -25,6 +26,12 @@ class ShizukuGuardUserService : IShizukuGuardService.Stub {
 
     @Volatile
     private var watchdogThread: Thread? = null
+
+    @Volatile
+    private var lastNotifCycleAtMillis: Long = 0L
+
+    @Volatile
+    private var lastA11yZombieRebindAtMillis: Long = 0L
 
     @Keep
     constructor() : super()
@@ -49,10 +56,10 @@ class ShizukuGuardUserService : IShizukuGuardService.Stub {
         val doze = execShell("dumpsys deviceidle whitelist +$pkg")
         val appops1 = execShell("cmd appops set $pkg RUN_IN_BACKGROUND allow")
         val appops2 = execShell("cmd appops set $pkg RUN_ANY_IN_BACKGROUND allow")
-        val notifAllow = if (notif.isNotBlank()) execShell("cmd notification allow_listener $notif") else Pair(0, "")
+        val notifOk = if (notif.isNotBlank()) ensureNotificationListenerBound(pkg, notif, forceCycle = true) else false
         val a11yOk = if (a11y.isNotBlank()) ensureAccessibilityServiceEnabled(a11y, forceRebind = true) else false
 
-        return "OK|uid=${Process.myUid()}|sec=${grantSec.first}|doze=${doze.first}|ops=${appops1.first},${appops2.first}|notif=${notifAllow.first}|a11y=$a11yOk"
+        return "OK|uid=${Process.myUid()}|sec=${grantSec.first}|doze=${doze.first}|ops=${appops1.first},${appops2.first}|notif=$notifOk|a11y=$a11yOk"
     }
 
     override fun startDaemonWatchdog(
@@ -122,11 +129,8 @@ class ShizukuGuardUserService : IShizukuGuardService.Stub {
         val appIsAlive = pidOut.trim().any { it.isDigit() }
 
         if (!appIsAlive) {
-            // App process was cleared by HyperOS / OEM cleaner -> restart guard service & force-rebind Accessibility
+            // App process was cleared by HyperOS / OEM cleaner -> restart guard service & force-rebind BOTH Accessibility & NotificationListener
             execShell("dumpsys deviceidle whitelist +$pkg")
-            if (notif.isNotBlank()) {
-                execShell("cmd notification allow_listener $notif")
-            }
             val (fgCode, _) = execShell("am start-foreground-service -n $guardSvc")
             if (fgCode != 0) {
                 execShell("am startservice -n $guardSvc")
@@ -134,12 +138,55 @@ class ShizukuGuardUserService : IShizukuGuardService.Stub {
             if (a11y.isNotBlank()) {
                 ensureAccessibilityServiceEnabled(a11y, forceRebind = true)
             }
+            if (notif.isNotBlank()) {
+                ensureNotificationListenerBound(pkg, notif, forceCycle = true)
+            }
         } else {
-            // Process is alive: verify Accessibility was not silently stripped from Settings.Secure
+            // Process is alive: verify BOTH Accessibility and NotificationListener are actively bound (auto-heal zombie states!)
+            val now = System.currentTimeMillis()
+            val (dumpCode, servicesDump) = execShell("dumpsys activity services $pkg")
             if (a11y.isNotBlank()) {
-                ensureAccessibilityServiceEnabled(a11y, forceRebind = false)
+                val a11yBound = if (dumpCode == 0) {
+                    ShizukuServiceDumpParser.isServiceActivelyBound(servicesDump, "AutoLedgerAccessibilityService")
+                } else {
+                    null
+                }
+                val needsZombieA11yRebind = (a11yBound == false) && (now - lastA11yZombieRebindAtMillis >= 30_000L)
+                if (needsZombieA11yRebind) {
+                    lastA11yZombieRebindAtMillis = now
+                }
+                ensureAccessibilityServiceEnabled(a11y, forceRebind = needsZombieA11yRebind)
+            }
+            if (notif.isNotBlank() && dumpCode == 0) {
+                val notifBound = ShizukuServiceDumpParser.isServiceActivelyBound(servicesDump, "PaymentNotificationListenerService")
+                if (notifBound == false && (now - lastNotifCycleAtMillis >= 30_000L)) {
+                    // Only cycle if notification listener permission is currently listed for this package
+                    val (nlCode, nlRaw) = execShell("settings get secure enabled_notification_listeners")
+                    if (nlCode == 0 && nlRaw.contains(pkg, ignoreCase = true)) {
+                        ensureNotificationListenerBound(pkg, notif, forceCycle = true)
+                    }
+                }
             }
         }
+    }
+
+    /**
+     * Re-binds `PaymentNotificationListenerService` cleanly via NotificationManagerService shell
+     * (`disallow_listener` -> 350ms -> `allow_listener`). Unlike `PackageManager.setComponentEnabledSetting`,
+     * this does NOT broadcast `ACTION_PACKAGE_CHANGED` and therefore NEVER disturbs AccessibilityService!
+     */
+    private fun ensureNotificationListenerBound(pkg: String, notifComponent: String, forceCycle: Boolean): Boolean {
+        lastNotifCycleAtMillis = System.currentTimeMillis()
+        if (forceCycle) {
+            execShell("cmd notification disallow_listener $notifComponent")
+            try {
+                Thread.sleep(350L)
+            } catch (_: InterruptedException) {
+                // ignore
+            }
+        }
+        val (allowCode, _) = execShell("cmd notification allow_listener $notifComponent")
+        return allowCode == 0 || execShell("settings get secure enabled_notification_listeners").second.contains(pkg, ignoreCase = true)
     }
 
     private fun ensureAccessibilityServiceEnabled(a11yComponent: String, forceRebind: Boolean): Boolean {
