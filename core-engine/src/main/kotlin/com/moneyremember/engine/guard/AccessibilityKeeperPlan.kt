@@ -23,12 +23,18 @@ class AccessibilityKeeperPlan(
     private var writes: Int = 0
     private var nextAt: Long = 0L
 
+    /**
+     * @param boundBySystem AccessibilityManager already lists our service as bound (our in-process flag may lag)
+     * @param processAgeMillis age of this process; a fresh process must not REBIND while the system is still binding
+     */
     fun next(
         enabled: Boolean,
         granted: Boolean,
         currentList: String?,
         connected: Boolean,
-        nowMillis: Long
+        nowMillis: Long,
+        boundBySystem: Boolean = false,
+        processAgeMillis: Long = Long.MAX_VALUE
     ): Step {
         if (!enabled) {
             unboundSince = NEVER
@@ -37,7 +43,7 @@ class AccessibilityKeeperPlan(
             nextAt = 0L
             return Step.NONE
         }
-        if (connected) {
+        if (connected || boundBySystem) {
             unboundSince = NEVER
             if (heldSince == NEVER) heldSince = nowMillis
             if (nowMillis - heldSince >= STABLE_MS) {
@@ -54,6 +60,11 @@ class AccessibilityKeeperPlan(
         val step = if (!isListed(currentList)) {
             Step.ADD
         } else {
+            // Removing a still-binding service is exactly what made the 防漏 badge flap 未开启 -> 运行中 after a cold start
+            if (processAgeMillis < COLD_START_GRACE_MS) {
+                unboundSince = NEVER
+                return Step.NONE
+            }
             if (unboundSince == NEVER) unboundSince = nowMillis
             if (nowMillis - unboundSince < UNBOUND_MS) return Step.NONE
             Step.REBIND
@@ -93,7 +104,10 @@ class AccessibilityKeeperPlan(
         private const val NEVER = Long.MIN_VALUE
 
         /** Listed in settings but unbound for this long -> system stopped trying to bind; do REBIND. */
-        const val UNBOUND_MS = 10_000L
+        const val UNBOUND_MS = 30_000L
+
+        /** A freshly started process never REBINDs during this window (the system may still be binding us). */
+        const val COLD_START_GRACE_MS = 20_000L
 
         /** Connected continuously for this long -> reset exponential backoff counter. */
         const val STABLE_MS = 60_000L

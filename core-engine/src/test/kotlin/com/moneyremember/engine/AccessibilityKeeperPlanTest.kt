@@ -37,39 +37,60 @@ class AccessibilityKeeperPlanTest {
         assertTrue(plan.isListed(listedShort))
         assertFalse(plan.isListed("com.other.pkg/.Service"))
 
-        // First seen listed-but-unbound at t=10_000 -> wait UNBOUND_MS
+        // First seen listed-but-unbound at t=10_000 -> wait UNBOUND_MS (30s)
         assertEquals(
             AccessibilityKeeperPlan.Step.NONE,
             plan.next(true, true, listedShort, connected = false, nowMillis = 10_000L)
         )
-        // Still within 10s grace window
+        // Still within 30s grace window
         assertEquals(
             AccessibilityKeeperPlan.Step.NONE,
-            plan.next(true, true, listedShort, connected = false, nowMillis = 19_500L)
+            plan.next(true, true, listedShort, connected = false, nowMillis = 39_500L)
         )
-        // After 10s -> REBIND, backoff becomes 5s (nextAt = 25_000)
+        // After 30s -> REBIND, backoff becomes 5s (nextAt = 45_000)
         assertEquals(
             AccessibilityKeeperPlan.Step.REBIND,
-            plan.next(true, true, listedShort, connected = false, nowMillis = 20_000L)
+            plan.next(true, true, listedShort, connected = false, nowMillis = 40_000L)
         )
         // Even if removed immediately during backoff window -> NONE
         assertEquals(
             AccessibilityKeeperPlan.Step.NONE,
-            plan.next(true, true, "", connected = false, nowMillis = 23_000L)
+            plan.next(true, true, "", connected = false, nowMillis = 43_000L)
         )
-        // After 5s backoff expires -> ADD, next backoff is 10s (nextAt = 35_000)
+        // After 5s backoff expires -> ADD, next backoff is 10s (nextAt = 55_000)
         assertEquals(
             AccessibilityKeeperPlan.Step.ADD,
-            plan.next(true, true, "", connected = false, nowMillis = 25_000L)
+            plan.next(true, true, "", connected = false, nowMillis = 45_000L)
         )
         assertEquals(
             AccessibilityKeeperPlan.Step.NONE,
-            plan.next(true, true, "", connected = false, nowMillis = 34_999L)
+            plan.next(true, true, "", connected = false, nowMillis = 54_999L)
         )
         assertEquals(
             AccessibilityKeeperPlan.Step.ADD,
-            plan.next(true, true, "", connected = false, nowMillis = 35_000L)
+            plan.next(true, true, "", connected = false, nowMillis = 55_000L)
         )
+    }
+
+    @Test
+    fun `never rebinds a service the system already bound or while a fresh process is still binding`() {
+        val plan = AccessibilityKeeperPlan(pkg, cls)
+        val listed = "$pkg/$cls"
+        // System lists us as bound although our in-process flag is still false -> no REBIND even after 60s
+        assertEquals(AccessibilityKeeperPlan.Step.NONE, plan.next(true, true, listed, false, 0L, boundBySystem = true))
+        assertEquals(AccessibilityKeeperPlan.Step.NONE, plan.next(true, true, listed, false, 60_000L, boundBySystem = true))
+
+        // Fresh process (age < 20s): listed-but-unbound never starts the REBIND timer
+        val fresh = AccessibilityKeeperPlan(pkg, cls)
+        assertEquals(AccessibilityKeeperPlan.Step.NONE, fresh.next(true, true, listed, false, 1_000L, processAgeMillis = 1_000L))
+        assertEquals(AccessibilityKeeperPlan.Step.NONE, fresh.next(true, true, listed, false, 19_000L, processAgeMillis = 19_000L))
+        // Timer only starts once the process is 20s old, then still needs the full 30s
+        assertEquals(AccessibilityKeeperPlan.Step.NONE, fresh.next(true, true, listed, false, 20_000L, processAgeMillis = 20_000L))
+        assertEquals(AccessibilityKeeperPlan.Step.NONE, fresh.next(true, true, listed, false, 49_999L, processAgeMillis = 49_999L))
+        assertEquals(AccessibilityKeeperPlan.Step.REBIND, fresh.next(true, true, listed, false, 50_000L, processAgeMillis = 50_000L))
+        // A force-stop that removed us from the setting is still re-added immediately, even in a fresh process
+        val afterForceStop = AccessibilityKeeperPlan(pkg, cls)
+        assertEquals(AccessibilityKeeperPlan.Step.ADD, afterForceStop.next(true, true, "", false, 500L, processAgeMillis = 500L))
     }
 
     @Test

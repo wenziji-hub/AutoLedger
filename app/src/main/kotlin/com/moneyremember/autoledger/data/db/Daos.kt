@@ -103,8 +103,13 @@ interface AccountDao {
     @Query("UPDATE accounts SET balanceCents = balanceCents + :deltaCents, updatedAtMillis = :now WHERE id = :id")
     suspend fun adjustBalance(id: Long, deltaCents: Long, now: Long = System.currentTimeMillis())
 
-    @Query("UPDATE accounts SET balanceCents = :balanceCents, updatedAtMillis = :now WHERE id = :id")
-    suspend fun setBalance(id: Long, balanceCents: Long, now: Long = System.currentTimeMillis())
+    @Query("UPDATE accounts SET balanceCents = :balanceCents, balanceAsOfMillis = :asOfMillis, updatedAtMillis = :now WHERE id = :id")
+    suspend fun setBalance(
+        id: Long,
+        balanceCents: Long,
+        asOfMillis: Long = System.currentTimeMillis(),
+        now: Long = System.currentTimeMillis()
+    )
 }
 
 @Dao

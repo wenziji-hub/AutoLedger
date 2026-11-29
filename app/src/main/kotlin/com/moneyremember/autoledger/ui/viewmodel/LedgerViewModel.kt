@@ -1,7 +1,11 @@
 package com.moneyremember.autoledger.ui.viewmodel
 
 import android.app.Application
+import android.database.ContentObserver
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.moneyremember.autoledger.AutoLedgerApp
@@ -30,12 +34,20 @@ import com.moneyremember.engine.update.RemoteReleaseInfo
 import com.moneyremember.engine.update.UpdateReleaseParser
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import java.io.File
@@ -64,6 +76,9 @@ sealed class EmailSyncUiState {
     data class Error(val message: String) : EmailSyncUiState()
 }
 
+/** Health re-check cadence while a screen observes it; cheap binder reads, and it lets debounce windows expire. */
+private const val HEALTH_TICK_MILLIS = 1_500L
+
 @OptIn(ExperimentalCoroutinesApi::class)
 class LedgerViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -82,14 +97,47 @@ class LedgerViewModel(application: Application) : AndroidViewModel(application) 
     val searchQuery: StateFlow<String> = _searchQuery
 
     private val _healthRefreshTick = MutableStateFlow(0L)
-    val healthStatus: StateFlow<CaptureHealthStatus> = combine(
-        _healthRefreshTick,
-        AutoLedgerAccessibilityService.isConnected,
-        AutoLedgerAccessibilityService.canTakeScreenshot,
-        PaymentNotificationListenerService.isConnected
-    ) { _, _, _, _ ->
-        PermissionGuardHelper.checkHealth(application)
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), PermissionGuardHelper.checkHealth(application))
+
+    /**
+     * Re-evaluated on explicit refreshes, on every service connect/disconnect, whenever either secure setting changes
+     * (ContentObserver, so a background re-add repaints at once), and on a light 1.5 s tick while a screen is
+     * subscribed (lets the debounce windows in [PermissionGuardHelper] expire without waiting for another event).
+     */
+    val healthStatus: StateFlow<CaptureHealthStatus> = merge(
+        _healthRefreshTick.map { },
+        secureSettingsChanges(application),
+        flow {
+            while (true) {
+                emit(Unit)
+                delay(HEALTH_TICK_MILLIS)
+            }
+        },
+        AutoLedgerAccessibilityService.isConnected.map { },
+        AutoLedgerAccessibilityService.canTakeScreenshot.map { },
+        PaymentNotificationListenerService.isConnected.map { }
+    ).map { PermissionGuardHelper.checkHealth(application) }
+        .distinctUntilChanged()
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), PermissionGuardHelper.checkHealth(application))
+
+    private fun secureSettingsChanges(app: Application): Flow<Unit> = callbackFlow {
+        val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+            override fun onChange(selfChange: Boolean) {
+                trySend(Unit)
+            }
+        }
+        val resolver = app.contentResolver
+        runCatching {
+            resolver.registerContentObserver(
+                Settings.Secure.getUriFor(Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES),
+                false,
+                observer
+            )
+            resolver.registerContentObserver(Settings.Secure.getUriFor("enabled_notification_listeners"), false, observer)
+        }
+        trySend(Unit)
+        awaitClose { runCatching { resolver.unregisterContentObserver(observer) } }
+    }
 
     private val _statusBanner = MutableStateFlow<String?>(null)
     val statusBanner: StateFlow<String?> = _statusBanner

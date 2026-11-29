@@ -239,6 +239,20 @@ class WeChatPayServiceCardTracker(
                 .orEmpty()
 
             val occurredAt = parseTodayDividerMillis(card.timeDividerAbove, timestampMillis, zoneId) ?: timestampMillis
+            val bankHint = AmountExtractor.extractBankAccountHint(joined).orEmpty()
+            val (transferFrom, transferTo) = if (type == TransactionType.TRANSFER) {
+                when {
+                    title.contains("提现") -> {
+                        val from = if (title.contains("零钱通") || joined.contains("零钱通")) "微信零钱通" else "微信零钱"
+                        from to bankHint
+                    }
+                    title.contains("转入零钱通") || title.contains("零钱通转入") -> (bankHint.ifBlank { "微信零钱" }) to "微信零钱通"
+                    title.contains("零钱通转出") -> "微信零钱通" to (bankHint.ifBlank { "微信零钱" })
+                    else -> "" to ""
+                }
+            } else {
+                "" to ""
+            }
 
             return ParsedTransaction(
                 amountCents = amountCents,
@@ -252,7 +266,9 @@ class WeChatPayServiceCardTracker(
                 occurredAtMillis = occurredAt,
                 confidence = 0.97f,
                 rawSummary = "$title | $merchant | ¥${"%.2f".format(amountCents / 100.0)} ($accountHint)",
-                originChannel = OriginChannels.WECHAT_SERVICE_CARD
+                originChannel = OriginChannels.WECHAT_SERVICE_CARD,
+                transferFromAccount = transferFrom,
+                transferToAccount = transferTo
             )
         }
 

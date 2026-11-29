@@ -145,7 +145,6 @@ class CaptureGuardService : Service() {
         if (userExplicitlyStopped) return
         if (!PaymentNotificationListenerService.isConnected.value) {
             PaymentNotificationListenerService.ensureBoundOrRevive(applicationContext, forceToggle = false)
-            PermissionGuardHelper.tryAutoRestoreNotificationListenerIfPermitted(applicationContext)
         }
         if (!AutoLedgerAccessibilityService.isConnected.value) {
             PermissionGuardHelper.tryAutoRestoreAccessibilityIfPermitted(applicationContext)
@@ -190,8 +189,10 @@ class CaptureGuardService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val a11yOk = AutoLedgerAccessibilityService.isConnected.value
-        val notifOk = PaymentNotificationListenerService.isConnected.value
+        // Same debounced states as the 防漏 page, so a sub-second rebind no longer flips this ongoing notification
+        val health = PermissionGuardHelper.checkHealth(this)
+        val a11yOk = health.accessibilityState.isHealthy
+        val notifOk = health.notificationState.isHealthy
         val guardBadge = when {
             a11yOk && notifOk -> "双引擎防漏守护中"
             a11yOk -> "无障碍守护中（等待通知监听）"

@@ -1,5 +1,6 @@
 package com.moneyremember.engine.dedup
 
+import com.moneyremember.engine.ledger.TransferLegs
 import com.moneyremember.engine.model.CaptureSource
 import com.moneyremember.engine.model.DeduplicationDecision
 import com.moneyremember.engine.model.ExistingRecordSnapshot
@@ -679,6 +680,18 @@ object TransactionDeduplicator {
         val mergedBalance = existing.balanceAfterCents ?: candidate.balanceAfterCents
         val mergedPlatform = chooseBetterPlatform(existing, candidate)
         val mergedType = chooseBetterType(existing.type, candidate.type)
+        val mergedLegs = if (mergedType == TransactionType.TRANSFER) {
+            val existingLegs = TransferLegs.of(
+                type = existing.type,
+                accountName = existing.accountHint,
+                transferFrom = existing.transferFromAccount,
+                transferTo = existing.transferToAccount
+            )
+            val incomingLegs = TransferLegs.of(candidate)
+            TransferLegs.merge(existingLegs, incomingLegs)
+        } else {
+            TransferLegs()
+        }
         val addsNewSource = candidate.captureSource !in existing.sources
         val cleanChannel = candidate.originChannel.trim()
         val addsNewChannel = cleanChannel.isNotEmpty() && cleanChannel !in existing.originChannels
@@ -690,6 +703,8 @@ object TransactionDeduplicator {
             mergedBalance != existing.balanceAfterCents ||
             mergedPlatform != existing.platform ||
             mergedType != existing.type ||
+            mergedLegs.from != existing.transferFromAccount ||
+            mergedLegs.to != existing.transferToAccount ||
             addsNewSource ||
             addsNewChannel
 
@@ -705,7 +720,9 @@ object TransactionDeduplicator {
                 reason = reason,
                 mergedPlatform = mergedPlatform.takeIf { it != existing.platform },
                 mergedType = mergedType.takeIf { it != existing.type },
-                addedOriginChannel = cleanChannel
+                addedOriginChannel = cleanChannel,
+                mergedTransferFromAccount = mergedLegs.from,
+                mergedTransferToAccount = mergedLegs.to
             )
         } else {
             DeduplicationDecision.IgnoreDuplicate(existingId = existing.id, reason = reason)

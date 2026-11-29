@@ -244,6 +244,7 @@ object WeChatNotificationParser {
             isServiceNotice -> OriginChannels.walletNotif(PACKAGE_WECHAT, "service_notice")
             else -> OriginChannels.walletNotif(PACKAGE_WECHAT, "wechat_pay")
         }
+        val (transferFrom, transferTo) = inferTransferLegs(normalized, type)
 
         return ParsedTransaction(
             amountCents = amountCents,
@@ -257,8 +258,25 @@ object WeChatNotificationParser {
             occurredAtMillis = timestampMillis,
             confidence = 0.93f,
             rawSummary = normalized.take(160),
-            originChannel = originChannel
+            originChannel = originChannel,
+            transferFromAccount = transferFrom,
+            transferToAccount = transferTo
         )
+    }
+
+    private fun inferTransferLegs(text: String, type: TransactionType): Pair<String, String> {
+        if (type != TransactionType.TRANSFER) return "" to ""
+        val bankHint = AmountExtractor.extractBankAccountHint(text).orEmpty()
+        return when {
+            text.contains("提现") -> {
+                val from = if (text.contains("零钱通")) "微信零钱通" else "微信零钱"
+                from to bankHint
+            }
+            text.contains("转入零钱通") -> (bankHint.ifBlank { "微信零钱" }) to "微信零钱通"
+            text.contains("零钱通转出") -> "微信零钱通" to (bankHint.ifBlank { "微信零钱" })
+            text.contains("充值") && text.contains("零钱") -> bankHint to "微信零钱"
+            else -> "" to ""
+        }
     }
 
     private fun extractMerchant(title: String, combined: String, type: TransactionType): String {

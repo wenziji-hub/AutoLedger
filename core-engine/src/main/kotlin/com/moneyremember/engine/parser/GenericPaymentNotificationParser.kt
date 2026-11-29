@@ -56,7 +56,7 @@ object GenericPaymentNotificationParser {
     private val ignoreKeywords = listOf(
         "验证码", "校验码", "动态密码", "确认码", "登录密码", "支付密码",
         "失败", "余额不足", "立减", "优惠券", "消费券", "领券", "抽奖",
-        "额度", "提额", "分期", "借款", "贷款", "授信", "待激活",
+        "提额", "借款", "贷款", "授信", "待激活",
         "最高可借", "最高可得", "积分兑换", "免费领", "返现", "满减",
         "消费满", "支付满", "领红包", "送红包", "红包雨", "百亿补贴", "拼团", "砍价", "助力",
         "待付款", "待支付", "取消订单", "账单已出", "本期账单", "账单金额",
@@ -134,10 +134,14 @@ object GenericPaymentNotificationParser {
     ): ParsedTransaction? {
         if (combined.isBlank()) return null
         if (ignoreKeywords.any { combined.contains(it) }) return null
+        // A "可用额度…" tail on a real credit-card spending push is not marketing; only limit/installment notices are
+        if (BankSmsParser.isCreditNotice(combined)) return null
         val isMerchantApp = bankMeta.first == PaymentPlatform.MEITUAN ||
             bankMeta.first == PaymentPlatform.JD_PAY ||
             bankMeta.first == PaymentPlatform.OTHER
         if (isMerchantApp && merchantOrderNoiseKeywords.any { combined.contains(it) }) return null
+        // Merchant-app credit products (月付/白条额度, 分期) are marketing there, never a spending alert
+        if (isMerchantApp && (combined.contains("额度") || combined.contains("分期"))) return null
 
         val originChannel = resolveOriginChannel(packageName, bankMeta.first, cleanTitle)
 

@@ -92,6 +92,7 @@ object AlipayNotificationParser {
             "无障碍播报" -> OriginChannels.a11yAnnounce(PACKAGE_ALIPAY)
             else -> OriginChannels.walletNotif(PACKAGE_ALIPAY)
         }
+        val (transferFrom, transferTo) = inferTransferLegs(combined, type)
 
         return ParsedTransaction(
             amountCents = amountCents,
@@ -105,8 +106,25 @@ object AlipayNotificationParser {
             occurredAtMillis = timestampMillis,
             confidence = 0.93f,
             rawSummary = "$title | $content".take(160),
-            originChannel = originChannel
+            originChannel = originChannel,
+            transferFromAccount = transferFrom,
+            transferToAccount = transferTo
         )
+    }
+
+    private fun inferTransferLegs(text: String, type: TransactionType): Pair<String, String> {
+        if (type != TransactionType.TRANSFER) return "" to ""
+        val bankHint = AmountExtractor.extractBankAccountHint(text).orEmpty()
+        return when {
+            text.contains("提现") -> {
+                val from = if (text.contains("余额宝")) "余额宝" else "支付宝余额"
+                from to bankHint
+            }
+            text.contains("转入余额宝") || text.contains("余额宝转入") -> (bankHint.ifBlank { "支付宝余额" }) to "余额宝"
+            text.contains("余额宝转出") || text.contains("转出至余额") -> "余额宝" to (bankHint.ifBlank { "支付宝余额" })
+            text.contains("充值") && text.contains("余额") -> bankHint to "支付宝余额"
+            else -> "" to ""
+        }
     }
 
     private fun extractMerchant(combined: String, type: TransactionType): String {

@@ -59,8 +59,19 @@ object AccessibilityScreenParser {
         "待对方确认收款", "待朋友确认收款", "待对方收款", "已退回原支付方式",
         "资金已退回零钱", "资金已退回原支付方式", "已退回你的零钱", "转入零钱通",
         "转入零钱通，享收益", "收款方备注", "付款方备注", "申请退还", "联系对方", "投诉",
-        "由对方发起", "账单明细", "收支明细"
+        "由对方发起", "账单明细", "收支明细",
+        // App-home chrome (pull-to-refresh header, search bar, tiles): never a merchant name
+        "松开刷新", "下拉刷新", "释放刷新", "正在刷新", "搜索", "搜索框", "更多操作", "扫一扫", "收付款",
+        "出行", "卡包", "最近消息", "为你推荐"
     )
+
+    /** Alipay home / message feed: tiles, search bar and pull-to-refresh header, plus past-payment previews. */
+    private val alipayHomeChromeTokens = setOf(
+        "扫一扫", "收付款", "出行", "卡包", "搜索框", "最近消息", "为你推荐", "松开刷新", "下拉刷新",
+        "释放刷新", "正在刷新", "更多操作", "首页", "视频", "我的"
+    )
+    private val relativeTimeTokenRegex = Regex("""^\d{1,3}\s*(?:秒|分钟|小时|天|周)前$""")
+    private val unreadCountTokenRegex = Regex("""^\d+\s*条新消息$""")
 
     private val namedRecipientAcceptedRegex = Regex("""^([^:：,，|\n]{1,28}?)\s*(?:已收钱|已收款)$""")
     private val namedRecipientRefundedRegex = Regex("""^([^:：,，|\n]{1,28}?)\s*(?:已退还|已被退还)$""")
@@ -118,6 +129,10 @@ object AccessibilityScreenParser {
             cls.contains("luckymoney") || cls.contains("walletorder") || cls.contains("collectmain")
         ) {
             return true
+        }
+        // Home pages and feeds quote past payments ("付款成功 ¥5.00 · 13小时前"); don't spam PARSE_SKIPPED for them
+        if (event.packageName == PACKAGE_ALIPAY && isAlipayHomeOrFeedScreen(event.screenTexts.map { it.trim() })) {
+            return false
         }
         val joined = event.screenTexts.joinToString(" ")
         return joined.contains("支付成功") ||
@@ -788,11 +803,15 @@ object AccessibilityScreenParser {
         timestampMillis: Long,
         allowHistoricalReentry: Boolean = false
     ): ParsedTransaction? {
+        // The Alipay home page shows old "付款成功 ¥5.00 · 13小时前" previews in 最近消息; that is history, not a payment
+        if (isAlipayHomeOrFeedScreen(tokens)) return null
         val recipientAcceptedYourTransfer = tokens.any {
             it.contains("对方已收款") || it.contains("对方已收钱") || it.contains("已被领取") || it.contains("已被接收")
         }
         val hasPaySuccess = tokens.any {
-            ocrPaySuccessRegex.matches(it) || it == "交易成功" || it.startsWith("付款成功")
+            ocrPaySuccessRegex.matches(it) || it == "交易成功" ||
+                // "付款成功，请…" header text is fine, but "付款成功 ¥5.00" is a preview line carrying its own amount
+                (it.startsWith("付款成功") && AmountExtractor.extractPrimaryAmountCents(it) == null)
         }
         val hasTransferSent = recipientAcceptedYourTransfer || tokens.any { it == "转账成功" || it.startsWith("已向") }
         val hasIncomeMarker = !recipientAcceptedYourTransfer && tokens.any {
@@ -1110,5 +1129,16 @@ object AccessibilityScreenParser {
             tokens.any { it.contains("账户余额") || it == "余额" } -> "支付宝余额"
             else -> "支付宝"
         }
+    }
+
+    /**
+     * Alipay home / message feed rather than a payment result: at least two home tiles or chrome labels
+     * (扫一扫, 收付款, 卡包, 搜索框, 最近消息, 松开刷新…), an unread counter ("293条新消息"), or a relative time
+     * ("13小时前") that only feeds and lists show. Result and bill-detail pages show none of these.
+     */
+    internal fun isAlipayHomeOrFeedScreen(tokens: List<String>): Boolean {
+        if (tokens.count { it in alipayHomeChromeTokens } >= 2) return true
+        if (tokens.any { unreadCountTokenRegex.matches(it) }) return true
+        return tokens.any { relativeTimeTokenRegex.matches(it) }
     }
 }

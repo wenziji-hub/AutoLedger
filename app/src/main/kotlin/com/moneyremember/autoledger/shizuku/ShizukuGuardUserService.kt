@@ -33,6 +33,16 @@ class ShizukuGuardUserService : IShizukuGuardService.Stub {
     @Volatile
     private var lastA11yZombieRebindAtMillis: Long = 0L
 
+    /** Consecutive watchdog polls that saw the service unbound; one bad sample is never enough to act. */
+    @Volatile
+    private var a11yDeadSamples: Int = 0
+
+    @Volatile
+    private var notifDeadSamples: Int = 0
+
+    @Volatile
+    private var lastDeadAppReviveAtMillis: Long = 0L
+
     @Keep
     constructor() : super()
 
@@ -56,8 +66,10 @@ class ShizukuGuardUserService : IShizukuGuardService.Stub {
         val doze = execShell("dumpsys deviceidle whitelist +$pkg")
         val appops1 = execShell("cmd appops set $pkg RUN_IN_BACKGROUND allow")
         val appops2 = execShell("cmd appops set $pkg RUN_ANY_IN_BACKGROUND allow")
-        val notifOk = if (notif.isNotBlank()) ensureNotificationListenerBound(pkg, notif, forceCycle = true) else false
-        val a11yOk = if (a11y.isNotBlank()) ensureAccessibilityServiceEnabled(a11y, forceRebind = true) else false
+        // Non-destructive on purpose: `allow_listener` rebinds a dead listener without revoking access first, and the
+        // accessibility entry is only (re-)added, never cycled, so tapping 授权 can't make the 防漏 badge flap.
+        val notifOk = if (notif.isNotBlank()) ensureNotificationListenerBound(pkg, notif) else false
+        val a11yOk = if (a11y.isNotBlank()) ensureAccessibilityServiceEnabled(a11y, forceRebind = false) else false
 
         return "OK|uid=${Process.myUid()}|sec=${grantSec.first}|doze=${doze.first}|ops=${appops1.first},${appops2.first}|notif=$notifOk|a11y=$a11yOk"
     }
@@ -127,64 +139,73 @@ class ShizukuGuardUserService : IShizukuGuardService.Stub {
     ) {
         val (_, pidOut) = execShell("pidof $pkg")
         val appIsAlive = pidOut.trim().any { it.isDigit() }
+        val now = System.currentTimeMillis()
 
         if (!appIsAlive) {
-            // App process was cleared by HyperOS / OEM cleaner -> restart guard service & force-rebind BOTH Accessibility & NotificationListener
+            a11yDeadSamples = 0
+            notifDeadSamples = 0
+            // Rate-limited: a user who force-stopped the app on purpose must not get both services cycled every poll
+            if (now - lastDeadAppReviveAtMillis < DEAD_APP_REVIVE_INTERVAL_MS) return
+            lastDeadAppReviveAtMillis = now
             execShell("dumpsys deviceidle whitelist +$pkg")
             val (fgCode, _) = execShell("am start-foreground-service -n $guardSvc")
             if (fgCode != 0) {
                 execShell("am startservice -n $guardSvc")
             }
             if (a11y.isNotBlank()) {
-                ensureAccessibilityServiceEnabled(a11y, forceRebind = true)
+                // Re-add only: binding the listed service restarts our process; cycling it here only adds churn
+                ensureAccessibilityServiceEnabled(a11y, forceRebind = false)
             }
             if (notif.isNotBlank()) {
-                ensureNotificationListenerBound(pkg, notif, forceCycle = true)
+                ensureNotificationListenerBound(pkg, notif)
             }
-        } else {
-            // Process is alive: verify BOTH Accessibility and NotificationListener are actively bound (auto-heal zombie states!)
-            val now = System.currentTimeMillis()
-            val (dumpCode, servicesDump) = execShell("dumpsys activity services $pkg")
-            if (a11y.isNotBlank()) {
-                val a11yBound = if (dumpCode == 0) {
-                    ShizukuServiceDumpParser.isServiceActivelyBound(servicesDump, "AutoLedgerAccessibilityService")
-                } else {
-                    null
-                }
-                val needsZombieA11yRebind = (a11yBound == false) && (now - lastA11yZombieRebindAtMillis >= 30_000L)
-                if (needsZombieA11yRebind) {
-                    lastA11yZombieRebindAtMillis = now
-                }
-                ensureAccessibilityServiceEnabled(a11y, forceRebind = needsZombieA11yRebind)
+            return
+        }
+
+        // Process is alive: verify BOTH services are actively bound. `null` (unreadable dump) is "unknown", never "dead".
+        val (dumpCode, servicesDump) = execShell("dumpsys activity services $pkg")
+        if (a11y.isNotBlank()) {
+            val a11yBound = if (dumpCode == 0) {
+                ShizukuServiceDumpParser.isServiceActivelyBound(servicesDump, "AutoLedgerAccessibilityService")
+            } else {
+                null
             }
-            if (notif.isNotBlank() && dumpCode == 0) {
-                val notifBound = ShizukuServiceDumpParser.isServiceActivelyBound(servicesDump, "PaymentNotificationListenerService")
-                if (notifBound == false && (now - lastNotifCycleAtMillis >= 30_000L)) {
-                    // Only cycle if notification listener permission is currently listed for this package
-                    val (nlCode, nlRaw) = execShell("settings get secure enabled_notification_listeners")
-                    if (nlCode == 0 && nlRaw.contains(pkg, ignoreCase = true)) {
-                        ensureNotificationListenerBound(pkg, notif, forceCycle = true)
-                    }
-                }
+            a11yDeadSamples = when (a11yBound) {
+                false -> a11yDeadSamples + 1
+                true -> 0
+                null -> a11yDeadSamples
+            }
+            val needsZombieA11yRebind = a11yDeadSamples >= DEAD_SAMPLES_BEFORE_ACTION &&
+                (now - lastA11yZombieRebindAtMillis >= ZOMBIE_ACTION_INTERVAL_MS)
+            if (needsZombieA11yRebind) {
+                lastA11yZombieRebindAtMillis = now
+                a11yDeadSamples = 0
+            }
+            ensureAccessibilityServiceEnabled(a11y, forceRebind = needsZombieA11yRebind)
+        }
+        if (notif.isNotBlank() && dumpCode == 0) {
+            val notifBound = ShizukuServiceDumpParser.isServiceActivelyBound(servicesDump, "PaymentNotificationListenerService")
+            notifDeadSamples = when (notifBound) {
+                false -> notifDeadSamples + 1
+                true -> 0
+                null -> notifDeadSamples
+            }
+            if (notifDeadSamples >= DEAD_SAMPLES_BEFORE_ACTION && (now - lastNotifCycleAtMillis >= ZOMBIE_ACTION_INTERVAL_MS)) {
+                notifDeadSamples = 0
+                ensureNotificationListenerBound(pkg, notif)
             }
         }
     }
 
     /**
-     * Re-binds `PaymentNotificationListenerService` cleanly via NotificationManagerService shell
-     * (`disallow_listener` -> 350ms -> `allow_listener`). Unlike `PackageManager.setComponentEnabledSetting`,
-     * this does NOT broadcast `ACTION_PACKAGE_CHANGED` and therefore NEVER disturbs AccessibilityService!
+     * Re-binds `PaymentNotificationListenerService` via NotificationManagerService shell with `allow_listener` ONLY.
+     * NMS rebinds approved-but-unbound listeners and skips already-bound ones, so there is no revocation window.
+     * (The old `disallow_listener` -> 350ms -> `allow_listener` cycle revoked access every time, which is exactly what
+     * the 防漏 page showed as 未开启 for a moment.) Unlike `PackageManager.setComponentEnabledSetting`, this does NOT
+     * broadcast `ACTION_PACKAGE_CHANGED` and therefore never disturbs the AccessibilityService.
      */
-    private fun ensureNotificationListenerBound(pkg: String, notifComponent: String, forceCycle: Boolean): Boolean {
+    private fun ensureNotificationListenerBound(pkg: String, notifComponent: String): Boolean {
         lastNotifCycleAtMillis = System.currentTimeMillis()
-        if (forceCycle) {
-            execShell("cmd notification disallow_listener $notifComponent")
-            try {
-                Thread.sleep(350L)
-            } catch (_: InterruptedException) {
-                // ignore
-            }
-        }
         val (allowCode, _) = execShell("cmd notification allow_listener $notifComponent")
         return allowCode == 0 || execShell("settings get secure enabled_notification_listeners").second.contains(pkg, ignoreCase = true)
     }
@@ -216,7 +237,16 @@ class ShizukuGuardUserService : IShizukuGuardService.Stub {
             } catch (_: InterruptedException) {
                 // ignore
             }
-            execShell("settings put secure enabled_accessibility_services '${(withoutSelf + a11yComponent).joinToString(":")}'")
+            // Re-read right before re-adding so another writer's edits made during the gap are not lost
+            val (afterCode, afterRaw) = execShell("settings get secure enabled_accessibility_services")
+            val afterGap = if (afterCode == 0) {
+                afterRaw.trim().let { if (it == "null") "" else it }
+                    .split(':').map { it.trim() }.filter { it.isNotEmpty() }
+                    .filterNot { it.equals(a11yComponent, ignoreCase = true) || it.equals(shortComp, ignoreCase = true) }
+            } else {
+                withoutSelf
+            }
+            execShell("settings put secure enabled_accessibility_services '${(afterGap + a11yComponent).joinToString(":")}'")
         }
         execShell("settings put secure accessibility_enabled 1")
         return true
@@ -235,7 +265,9 @@ class ShizukuGuardUserService : IShizukuGuardService.Stub {
                         val buf = CharArray(1024)
                         var n: Int
                         while (reader.read(buf).also { n = it } >= 0) {
-                            if (outBuilder.length < 4096) {
+                            // dumpsys output for our FGS + both services easily exceeds 4 KB; a truncated dump used to
+                            // hide a healthy service's block and get it "rebound" as a zombie every 30 s
+                            if (outBuilder.length < MAX_SHELL_OUTPUT_CHARS) {
                                 outBuilder.append(buf, 0, n)
                             }
                         }
@@ -251,7 +283,7 @@ class ShizukuGuardUserService : IShizukuGuardService.Stub {
                 readerThread.join(300L)
                 return Pair(-2, "timeout_${timeoutSec}s")
             }
-            readerThread.join(500L)
+            readerThread.join(1_500L)
             Pair(proc.exitValue(), outBuilder.toString().trim())
         } catch (e: Throwable) {
             runCatching { proc?.destroyForcibly() }
@@ -263,5 +295,14 @@ class ShizukuGuardUserService : IShizukuGuardService.Stub {
         return raw.trim().filter { ch ->
             ch.isLetterOrDigit() || ch == '.' || ch == '_' || ch == '/' || ch == '$' || ch == '-'
         }
+    }
+
+    private companion object {
+        /** A service must look unbound on this many consecutive polls (>= 15 s apart) before the watchdog acts. */
+        const val DEAD_SAMPLES_BEFORE_ACTION = 2
+        const val ZOMBIE_ACTION_INTERVAL_MS = 30_000L
+        const val DEAD_APP_REVIVE_INTERVAL_MS = 60_000L
+        /** Big enough for a complete `dumpsys activity services <pkg>` block list. */
+        const val MAX_SHELL_OUTPUT_CHARS = 256 * 1024
     }
 }

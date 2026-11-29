@@ -36,7 +36,11 @@ data class TransactionEntity(
     val confirmedByUser: Boolean = false,
     val rawSummary: String = "",
     @ColumnInfo(defaultValue = "")
-    val originChannels: String = ""
+    val originChannels: String = "",
+    @ColumnInfo(defaultValue = "")
+    val transferFromAccount: String = "",
+    @ColumnInfo(defaultValue = "")
+    val transferToAccount: String = ""
 ) {
     fun txType(): TransactionType = runCatching { TransactionType.valueOf(type) }.getOrDefault(TransactionType.EXPENSE)
 
@@ -65,7 +69,9 @@ data class TransactionEntity(
         balanceAfterCents = balanceAfterCents,
         occurredAtMillis = occurredAtMillis,
         sources = sourceSet(),
-        originChannels = originChannelSet()
+        originChannels = originChannelSet(),
+        transferFromAccount = transferFromAccount,
+        transferToAccount = transferToAccount
     )
 }
 
@@ -80,7 +86,9 @@ data class AccountEntity(
     val balanceCents: Long = 0L,
     val cardTail: String? = null,
     val isCredit: Boolean = false,
-    val updatedAtMillis: Long = System.currentTimeMillis()
+    val updatedAtMillis: Long = System.currentTimeMillis(),
+    @ColumnInfo(defaultValue = "0")
+    val balanceAsOfMillis: Long = 0L
 )
 
 @Entity(tableName = "category_rules")

@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldState
@@ -64,6 +65,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.moneyremember.autoledger.BuildConfig
+import com.moneyremember.autoledger.data.db.RawCaptureLogEntity
 import com.moneyremember.autoledger.capture.PermissionGuardHelper
 import com.moneyremember.autoledger.capture.SimulationScenario
 import com.moneyremember.autoledger.shizuku.ShizukuAvailability
@@ -75,6 +77,7 @@ import com.moneyremember.autoledger.ui.theme.WarningAmber
 import com.moneyremember.autoledger.ui.viewmodel.EmailSyncUiState
 import com.moneyremember.autoledger.ui.viewmodel.LedgerViewModel
 import com.moneyremember.autoledger.update.UpdateUiState
+import com.moneyremember.engine.guard.GuardLinkState
 import com.moneyremember.engine.importer.BillZipExtractor
 import com.moneyremember.engine.importer.EmailBillFetcher
 import com.moneyremember.engine.model.MoneyFormat
@@ -85,6 +88,18 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
 private val logTimeFormatter = DateTimeFormatter.ofPattern("MM-dd HH:mm:ss")
+
+private fun formatLogTime(millis: Long): String =
+    Instant.ofEpochMilli(millis).atZone(ZoneId.systemDefault()).format(logTimeFormatter)
+
+/** Same text for 「复制全部」 and single-row copy, so pasted logs always carry time, source, outcome and raw text. */
+private fun formatCaptureLog(log: RawCaptureLogEntity): String =
+    "[${formatLogTime(log.createdAtMillis)}] ${log.source} | ${log.outcome} | ${log.packageOrSender}\n${log.detail}\n${log.rawText}"
+
+private fun copyPlainTextToClipboard(context: Context, label: String, text: String) {
+    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+    cm.setPrimaryClip(ClipData.newPlainText(label, text))
+}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -255,26 +270,32 @@ fun GuardCenterScreen(
 
                     PermissionRow(
                         title = "1. 无障碍服务（最关键）",
-                        subtitle = if (health.isAccessibilityZombie) {
-                            "系统开关虽开，但进程已被清理断开！请点右侧关闭再重新开启"
-                        } else {
-                            "捕获微信/支付宝/云闪付/美团付款成功页、收款页、红包和转账详情"
+                        subtitle = when (health.accessibilityState) {
+                            GuardLinkState.DISCONNECTED -> "系统开关虽开，但进程已被清理断开！请点右侧关闭再重新开启"
+                            GuardLinkState.RECOVERING -> "正在等待系统重新连接（刚启动或后台恢复中，通常几秒内自动恢复）"
+                            else -> "捕获微信/支付宝/云闪付/美团付款成功页、收款页、红包和转账详情"
                         },
-                        granted = health.accessibilityLiveConnected,
-                        statusOverride = if (health.isAccessibilityZombie) "已断开" else null,
+                        granted = health.accessibilityState.isHealthy,
+                        statusOverride = when (health.accessibilityState) {
+                            GuardLinkState.RECOVERING, GuardLinkState.DISCONNECTED -> health.accessibilityState.label
+                            else -> null
+                        },
                         actionLabel = if (health.isAccessibilityZombie) "去重开" else "去开启",
                         onAction = { PermissionGuardHelper.openAccessibilitySettings(context) }
                     )
                     HorizontalDivider()
                     PermissionRow(
                         title = "2. 通知使用权（最关键）",
-                        subtitle = if (health.isNotificationZombie) {
-                            "系统开关虽开，但后台清理导致监听假死！点右侧「一键重连」自动唤醒，无需手动重开关"
-                        } else {
-                            "捕获微信收款、支付宝到账、免密自动扣费与银行App动账"
+                        subtitle = when (health.notificationState) {
+                            GuardLinkState.DISCONNECTED -> "系统开关虽开，但后台清理导致监听假死！点右侧「一键重连」自动唤醒，无需手动重开关"
+                            GuardLinkState.RECOVERING -> "正在等待系统重新连接（刚启动或后台恢复中，通常几秒内自动恢复）"
+                            else -> "捕获微信收款、支付宝到账、免密自动扣费与银行App动账"
                         },
-                        granted = health.notificationLiveConnected,
-                        statusOverride = if (health.isNotificationZombie) "已断开" else null,
+                        granted = health.notificationState.isHealthy,
+                        statusOverride = when (health.notificationState) {
+                            GuardLinkState.RECOVERING, GuardLinkState.DISCONNECTED -> health.notificationState.label
+                            else -> null
+                        },
                         actionLabel = if (health.isNotificationZombie) "一键重连" else "去开启",
                         onAction = {
                             if (health.isNotificationZombie) {
@@ -1136,14 +1157,9 @@ fun GuardCenterScreen(
             }
         }
 
-        // 8. Raw Capture Audit Log (Copyable + Diagnostic Mode)
-        item {
-            fun copyTextToClipboard(label: String, text: String, toast: String) {
-                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
-                cm.setPrimaryClip(ClipData.newPlainText(label, text))
-                viewModel.showToastMessage(toast)
-            }
-
+        // 8. Raw Capture Audit Log (Copyable + Diagnostic Mode): a header card plus one lazily-composed row per log,
+        // so all of the latest 100 entries are visible (previously the UI cut them to 15 and 「复制全部」 to 20).
+        item(key = "capture_log_header") {
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(18.dp),
@@ -1162,13 +1178,9 @@ fun GuardCenterScreen(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             if (captureLogs.isNotEmpty()) {
                                 TextButton(onClick = {
-                                    val fullDump = captureLogs.take(20).joinToString("\n---\n") { log ->
-                                        val time = Instant.ofEpochMilli(log.createdAtMillis)
-                                            .atZone(ZoneId.systemDefault())
-                                            .format(logTimeFormatter)
-                                        "[$time] ${log.source} | ${log.outcome} | ${log.packageOrSender}\n${log.detail}\n${log.rawText}"
-                                    }
-                                    copyTextToClipboard("AutoLedgerLogs", fullDump, "已复制全部捕获日志到剪贴板")
+                                    val fullDump = captureLogs.joinToString("\n---\n") { formatCaptureLog(it) }
+                                    copyPlainTextToClipboard(context, "AutoLedgerLogs", fullDump)
+                                    viewModel.showToastMessage("已复制全部 ${captureLogs.size} 条捕获日志到剪贴板")
                                 }) {
                                     Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp))
                                     Spacer(modifier = Modifier.width(4.dp))
@@ -1188,65 +1200,27 @@ fun GuardCenterScreen(
                         onCheckedChange = { viewModel.toggleDebugVerboseCaptureLog(it) }
                     )
 
-                    if (captureLogs.isEmpty()) {
-                        Text(
-                            text = "暂无捕获日志。产生自动记账或点击上方模拟按钮后可在此核验每笔解析与去重过程。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    } else {
-                        SelectionContainer {
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                captureLogs.take(15).forEach { log ->
-                                    val time = Instant.ofEpochMilli(log.createdAtMillis)
-                                        .atZone(ZoneId.systemDefault())
-                                        .format(logTimeFormatter)
-                                    val badgeColor = when (log.outcome) {
-                                        "INSERTED" -> IncomeGreen
-                                        "MERGED" -> TealPrimary
-                                        "DUPLICATE_IGNORED" -> WarningAmber
-                                        else -> MaterialTheme.colorScheme.onSurfaceVariant
-                                    }
-                                    Column(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(10.dp))
-                                            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f))
-                                            .clickable {
-                                                val single = "[$time] ${log.source} | ${log.outcome} | ${log.packageOrSender}\n${log.detail}\n${log.rawText}"
-                                                copyTextToClipboard("AutoLedgerLog", single, "已复制该条日志")
-                                            }
-                                            .padding(10.dp)
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Text(
-                                                text = "${log.source} · ${log.outcome}",
-                                                fontSize = 11.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                color = badgeColor
-                                            )
-                                            Text("$time · 点此复制", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                        }
-                                        if (log.detail.isNotBlank()) {
-                                            Text(log.detail, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                                        }
-                                        Text(
-                                            text = log.rawText,
-                                            fontSize = 11.sp,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 4
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    Text(
+                        text = if (captureLogs.isEmpty()) {
+                            "暂无捕获日志。产生自动记账或点击上方模拟按钮后可在此核验每笔解析与去重过程。"
+                        } else {
+                            "共 ${captureLogs.size} 条，最新在上，向下滑动查看全部；点击单条可复制。"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             }
+        }
+
+        items(captureLogs, key = { log -> "capture_log_${log.id}" }) { log ->
+            CaptureLogRow(
+                log = log,
+                onCopy = { text ->
+                    copyPlainTextToClipboard(context, "AutoLedgerLog", text)
+                    viewModel.showToastMessage("已复制该条日志")
+                }
+            )
         }
     }
 }
@@ -1320,5 +1294,49 @@ private fun SettingToggleRow(
             Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+@Composable
+private fun CaptureLogRow(log: RawCaptureLogEntity, onCopy: (String) -> Unit) {
+    val time = remember(log.createdAtMillis) { formatLogTime(log.createdAtMillis) }
+    val badgeColor = when (log.outcome) {
+        "INSERTED" -> IncomeGreen
+        "MERGED" -> TealPrimary
+        "DUPLICATE_IGNORED" -> WarningAmber
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    SelectionContainer {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(MaterialTheme.colorScheme.surface)
+                .clickable { onCopy(formatCaptureLog(log)) }
+                .padding(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "${log.source} · ${log.outcome}",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = badgeColor
+                )
+                Text("$time · 点此复制", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            if (log.detail.isNotBlank()) {
+                Text(log.detail, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+            }
+            Text(
+                text = log.rawText,
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 4
+            )
+        }
     }
 }

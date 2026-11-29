@@ -1,6 +1,8 @@
 package com.moneyremember.autoledger.capture
 
 import android.Manifest
+import android.accessibilityservice.AccessibilityServiceInfo
+import android.app.NotificationManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -8,11 +10,15 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
+import android.os.Process
 import android.os.SystemClock
 import android.provider.Settings
+import android.view.accessibility.AccessibilityManager
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.moneyremember.engine.guard.AccessibilityKeeperPlan
+import com.moneyremember.engine.guard.GuardLinkState
+import com.moneyremember.engine.guard.GuardStatusDebouncer
 
 data class CaptureHealthStatus(
     val accessibilityEnabled: Boolean,
@@ -24,11 +30,14 @@ data class CaptureHealthStatus(
     val smsPermissionGranted: Boolean,
     val batteryOptimizationIgnored: Boolean,
     val postNotificationGranted: Boolean,
-    val oemTip: String
+    val oemTip: String,
+    /** Debounced display state (see [GuardStatusDebouncer]); raw booleans above flap during rebinds and cold starts. */
+    val accessibilityState: GuardLinkState = if (accessibilityLiveConnected) GuardLinkState.RUNNING else GuardLinkState.RECOVERING,
+    val notificationState: GuardLinkState = if (notificationLiveConnected) GuardLinkState.RUNNING else GuardLinkState.RECOVERING
 ) {
-    /** True when system toggle says ON but ROM killed the service binder (zombie state). */
+    /** System toggle says ON but the ROM killed the service binder for a while (confirmed zombie, not a blip). */
     val isAccessibilityZombie: Boolean
-        get() = accessibilityEnabled && !accessibilityLiveConnected
+        get() = accessibilityState == GuardLinkState.DISCONNECTED
 
     val needsAccessibilityReenableForScreenshot: Boolean
         get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
@@ -36,13 +45,21 @@ data class CaptureHealthStatus(
             !accessibilityCanTakeScreenshot
 
     val isNotificationZombie: Boolean
-        get() = notificationListenerEnabled && !notificationLiveConnected
+        get() = notificationState == GuardLinkState.DISCONNECTED
 
     val coreScorePercent: Int
         get() {
             var score = 0
-            if (accessibilityLiveConnected) score += 35 else if (accessibilityEnabled) score += 15
-            if (notificationLiveConnected) score += 30 else if (notificationListenerEnabled) score += 15
+            score += when (accessibilityState) {
+                GuardLinkState.RUNNING, GuardLinkState.RECOVERING -> 35
+                GuardLinkState.DISCONNECTED -> 15
+                GuardLinkState.OFF -> 0
+            }
+            score += when (notificationState) {
+                GuardLinkState.RUNNING, GuardLinkState.RECOVERING -> 30
+                GuardLinkState.DISCONNECTED -> 15
+                GuardLinkState.OFF -> 0
+            }
             if (overlayPermissionGranted) score += 15
             if (batteryOptimizationIgnored) score += 10
             if (smsPermissionGranted) score += 10
@@ -50,27 +67,62 @@ data class CaptureHealthStatus(
         }
 
     val isFullProtectionActive: Boolean
-        get() = accessibilityLiveConnected && notificationLiveConnected && overlayPermissionGranted
+        get() = accessibilityState.isHealthy && notificationState.isHealthy && overlayPermissionGranted
 }
 
 object PermissionGuardHelper {
 
+    // Process-wide so the debounce windows survive ViewModel / screen recreation
+    private val accessibilityDebouncer = GuardStatusDebouncer()
+    private val notificationDebouncer = GuardStatusDebouncer()
+
+    /** elapsedRealtime until which an in-app self-heal write is considered in flight (shown as 恢复中, not 未开启). */
+    @Volatile
+    private var accessibilitySelfHealUntil: Long = 0L
+
+    fun processAgeMillis(): Long =
+        (SystemClock.elapsedRealtime() - Process.getStartElapsedRealtime()).coerceAtLeast(0L)
+
     fun checkHealth(context: Context): CaptureHealthStatus {
-        val a11ySetting = isAccessibilitySettingOn(context)
-        val a11yLive = AutoLedgerAccessibilityService.isConnected.value
+        val now = SystemClock.elapsedRealtime()
+        val processAge = processAgeMillis()
+        val a11yGranted = isAccessibilitySettingOn(context)
+        val a11yFlag = AutoLedgerAccessibilityService.isConnected.value
+        val a11yLive = a11yFlag || isAccessibilityBoundBySystem(context)
         val a11yScreenshot = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            !a11yLive || AutoLedgerAccessibilityService.canTakeScreenshot.value
+            !a11yFlag || AutoLedgerAccessibilityService.canTakeScreenshot.value
         } else {
             true
         }
-        val notifSetting = isNotificationSettingOn(context)
+        val notifGranted = isNotificationSettingOn(context)
         val notifLive = PaymentNotificationListenerService.isConnected.value
 
+        // After a HyperOS force-stop the keeper re-adds our accessibility entry within seconds when it may write
+        // secure settings, so a young process with that grant is "healing", not "off".
+        val canSelfHeal = hasWriteSecureSettings(context)
+        val a11yHealing = now < accessibilitySelfHealUntil ||
+            (canSelfHeal && processAge < GuardStatusDebouncer.COLD_START_GRACE_MILLIS)
+
+        val a11yState = accessibilityDebouncer.update(
+            granted = a11yGranted,
+            alive = a11yLive,
+            nowMillis = now,
+            processAgeMillis = processAge,
+            healing = a11yHealing
+        )
+        val notifState = notificationDebouncer.update(
+            granted = notifGranted,
+            alive = notifLive,
+            nowMillis = now,
+            processAgeMillis = processAge,
+            healing = false
+        )
+
         return CaptureHealthStatus(
-            accessibilityEnabled = a11ySetting || a11yLive,
+            accessibilityEnabled = a11yGranted || a11yLive,
             accessibilityLiveConnected = a11yLive,
             accessibilityCanTakeScreenshot = a11yScreenshot,
-            notificationListenerEnabled = notifSetting || notifLive,
+            notificationListenerEnabled = notifGranted || notifLive,
             notificationLiveConnected = notifLive,
             overlayPermissionGranted = Settings.canDrawOverlays(context),
             smsPermissionGranted = ContextCompat.checkSelfPermission(
@@ -86,24 +138,58 @@ object PermissionGuardHelper {
             } else {
                 true
             },
-            oemTip = detectOemKeepAliveTip()
+            oemTip = detectOemKeepAliveTip(),
+            accessibilityState = a11yState,
+            notificationState = notifState
         )
     }
 
+    private fun accessibilityComponent(context: Context): ComponentName =
+        ComponentName(context.packageName, AutoLedgerAccessibilityService::class.java.name)
+
+    private fun notificationComponent(context: Context): ComponentName =
+        ComponentName(context.packageName, PaymentNotificationListenerService::class.java.name)
+
+    /** Exact component match (handles both "pkg/.capture.X" and "pkg/pkg.capture.X"), no substring guessing. */
     private fun isAccessibilitySettingOn(context: Context): Boolean {
-        val enabledServices = Settings.Secure.getString(
-            context.contentResolver,
-            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
-        ) ?: return false
-        val target = "${context.packageName}/${AutoLedgerAccessibilityService::class.java.name}"
-        val shortTarget = "${context.packageName}/.capture.AutoLedgerAccessibilityService"
-        return enabledServices.contains(target, ignoreCase = true) ||
-            enabledServices.contains(shortTarget, ignoreCase = true)
+        val enabledServices = runCatching {
+            Settings.Secure.getString(context.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
+        }.getOrNull() ?: return false
+        val me = accessibilityComponent(context)
+        return enabledServices.split(':').any { entry ->
+            ComponentName.unflattenFromString(entry.trim()) == me
+        }
     }
 
+    /** AccessibilityManager reports the services the system has actually bound; our own flag can lag behind it. */
+    private fun isAccessibilityBoundBySystem(context: Context): Boolean {
+        val am = context.getSystemService(AccessibilityManager::class.java) ?: return false
+        val me = accessibilityComponent(context)
+        return runCatching {
+            am.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK).any { info ->
+                val si = info.resolveInfo?.serviceInfo ?: return@any false
+                ComponentName(si.packageName, si.name) == me
+            }
+        }.getOrDefault(false)
+    }
+
+    /**
+     * NotificationManagerService's own in-memory approval (API 27+). The `enabled_notification_listeners` secure
+     * setting is only a mirror on modern Android and can be momentarily blank, which used to read as 未开启.
+     */
     private fun isNotificationSettingOn(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            val nm = context.getSystemService(NotificationManager::class.java)
+            if (nm != null) {
+                runCatching { return nm.isNotificationListenerAccessGranted(notificationComponent(context)) }
+            }
+        }
         return NotificationManagerCompat.getEnabledListenerPackages(context).contains(context.packageName)
     }
+
+    private fun hasWriteSecureSettings(context: Context): Boolean =
+        ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_SECURE_SETTINGS) ==
+            PackageManager.PERMISSION_GRANTED
 
     fun isIgnoringBatteryOptimizations(context: Context): Boolean {
         val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return false
@@ -250,52 +336,11 @@ object PermissionGuardHelper {
     @Volatile
     private var keeperPlan: AccessibilityKeeperPlan? = null
 
-    @Volatile
-    private var lastNotifSecureCycleAtMillis: Long = 0L
-
-    /**
-     * When `WRITE_SECURE_SETTINGS` is held (granted once via Shizuku, persists permanently offline)
-     * and NotificationListener is enabled in system settings yet detached (zombie after swipe-away),
-     * cycles our entry in `enabled_notification_listeners` (350ms gap) so `NotificationManagerService`
-     * cleanly re-binds without toggling PackageManager components or disturbing Accessibility.
-     */
-    @Synchronized
-    fun tryAutoRestoreNotificationListenerIfPermitted(context: Context): Boolean {
-        val appCtx = context.applicationContext
-        if (PaymentNotificationListenerService.isConnected.value) return false
-        val granted = ContextCompat.checkSelfPermission(
-            appCtx,
-            Manifest.permission.WRITE_SECURE_SETTINGS
-        ) == PackageManager.PERMISSION_GRANTED
-        if (!granted) return false
-        val now = SystemClock.elapsedRealtime()
-        if (now - lastNotifSecureCycleAtMillis < 30_000L) return false
-
-        val settingKey = "enabled_notification_listeners"
-        val current = runCatching {
-            Settings.Secure.getString(appCtx.contentResolver, settingKey)
-        }.getOrNull().orEmpty()
-        val entries = current.split(':').map { it.trim() }.filter { it.isNotEmpty() }
-        val fullComp = "${appCtx.packageName}/${PaymentNotificationListenerService::class.java.name}"
-        val shortComp = "${appCtx.packageName}/.capture.PaymentNotificationListenerService"
-        val isListed = entries.any { it.equals(fullComp, ignoreCase = true) || it.equals(shortComp, ignoreCase = true) }
-        if (!isListed) return false
-
-        lastNotifSecureCycleAtMillis = now
-        return runCatching {
-            val withoutMe = entries.filterNot {
-                it.equals(fullComp, ignoreCase = true) || it.equals(shortComp, ignoreCase = true)
-            }
-            Settings.Secure.putString(appCtx.contentResolver, settingKey, withoutMe.joinToString(":"))
-            SystemClock.sleep(350L)
-            val latest = Settings.Secure.getString(appCtx.contentResolver, settingKey).orEmpty()
-                .split(':').map { it.trim() }.filter { it.isNotEmpty() }
-                .filterNot { it.equals(fullComp, ignoreCase = true) || it.equals(shortComp, ignoreCase = true) }
-            Settings.Secure.putString(appCtx.contentResolver, settingKey, (latest + fullComp).joinToString(":"))
-            PaymentNotificationListenerService.requestRebindSafe(appCtx)
-            true
-        }.getOrDefault(false)
-    }
+    // NOTE: the old notification-listener "self-heal" (remove our entry from `enabled_notification_listeners`,
+    // sleep 350 ms, re-add) was removed. Since Android 8 NotificationManagerService only mirrors approvals into that
+    // setting and never reads it back, so the cycle could not rebind anything; it only blanked the value and made
+    // the 防漏 page flip to 未开启 and back. Reconnection now relies on requestRebind in onListenerDisconnected and on
+    // the user's explicit 一键重连.
 
     /**
      * Ported from dsh-Go's `A11yKeeper`:
@@ -309,17 +354,15 @@ object PermissionGuardHelper {
     @Synchronized
     fun tryAutoRestoreAccessibilityIfPermitted(context: Context): Boolean {
         val appCtx = context.applicationContext
-        val granted = ContextCompat.checkSelfPermission(
-            appCtx,
-            Manifest.permission.WRITE_SECURE_SETTINGS
-        ) == PackageManager.PERMISSION_GRANTED
+        val granted = hasWriteSecureSettings(appCtx)
         val plan = keeperPlan ?: AccessibilityKeeperPlan(
             appCtx.packageName,
             AutoLedgerAccessibilityService::class.java.name
         ).also { keeperPlan = it }
 
         val connected = AutoLedgerAccessibilityService.isConnected.value
-        val currentList = if (granted && !connected) {
+        val boundBySystem = !connected && isAccessibilityBoundBySystem(appCtx)
+        val currentList = if (granted && !connected && !boundBySystem) {
             runCatching {
                 Settings.Secure.getString(
                     appCtx.contentResolver,
@@ -335,9 +378,13 @@ object PermissionGuardHelper {
             granted = granted,
             currentList = currentList,
             connected = connected,
-            nowMillis = SystemClock.elapsedRealtime()
+            nowMillis = SystemClock.elapsedRealtime(),
+            boundBySystem = boundBySystem,
+            processAgeMillis = processAgeMillis()
         )
         if (step == AccessibilityKeeperPlan.Step.NONE) return false
+        // The UI shows 恢复中 (not 未开启) while our own write is in flight and the system rebinds
+        accessibilitySelfHealUntil = SystemClock.elapsedRealtime() + AccessibilityKeeperPlan.REBIND_GAP_MS + 5_000L
 
         return runCatching {
             when (step) {

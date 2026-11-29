@@ -14,7 +14,8 @@ import java.time.ZoneId
 data class WalletDetailSyncBatch(
     val accountName: String,
     val transactions: List<ParsedTransaction>,
-    val latestBalanceCents: Long?
+    val latestBalanceCents: Long?,
+    val latestBalanceAtMillis: Long? = null
 )
 
 /**
@@ -87,6 +88,7 @@ object WeChatWalletDetailParser {
 
         val parsedRows = mutableListOf<ParsedTransaction>()
         var latestBalanceCents: Long? = null
+        var latestBalanceAtMillis: Long? = null
         var rowsWithExplicitBalance = 0
         val usedIndices = HashSet<Int>()
 
@@ -134,9 +136,11 @@ object WeChatWalletDetailParser {
                 val merchant = cleanWalletDetailMerchant(title, txType)
                 val note = if (title != merchant) title.take(60) else ""
 
-                if (latestBalanceCents == null && rowBalance != null) {
+                if (rowBalance != null && (latestBalanceAtMillis == null || rowTimestamp > latestBalanceAtMillis)) {
                     latestBalanceCents = rowBalance
+                    latestBalanceAtMillis = rowTimestamp
                 }
+                val (transferFrom, transferTo) = resolveTransferLegs(sign, title, txType, accountName)
 
                 parsedRows.add(
                     ParsedTransaction(
@@ -151,7 +155,9 @@ object WeChatWalletDetailParser {
                         occurredAtMillis = rowTimestamp,
                         confidence = 0.99f,
                         rawSummary = "零钱明细 | $title | $sign${MoneyFormat.formatYuan(amountCents, false)}",
-                        originChannel = OriginChannels.WECHAT_WALLET_DETAIL
+                        originChannel = OriginChannels.WECHAT_WALLET_DETAIL,
+                        transferFromAccount = transferFrom,
+                        transferToAccount = transferTo
                     )
                 )
             }
@@ -166,7 +172,8 @@ object WeChatWalletDetailParser {
         return WalletDetailSyncBatch(
             accountName = accountName,
             transactions = parsedRows,
-            latestBalanceCents = latestBalanceCents
+            latestBalanceCents = latestBalanceCents,
+            latestBalanceAtMillis = latestBalanceAtMillis
         )
     }
 
@@ -357,6 +364,22 @@ object WeChatWalletDetailParser {
             return TransactionType.TRANSFER
         }
         return if (sign == "+") TransactionType.INCOME else TransactionType.EXPENSE
+    }
+
+    private fun resolveTransferLegs(
+        sign: String,
+        title: String,
+        type: TransactionType,
+        accountName: String
+    ): Pair<String, String> {
+        if (type != TransactionType.TRANSFER) return "" to ""
+        val isLqtMove = title.contains("零钱通")
+        val peer = when {
+            isLqtMove && accountName == "微信零钱" -> "微信零钱通"
+            isLqtMove && accountName == "微信零钱通" -> "微信零钱"
+            else -> ""
+        }
+        return if (sign == "-") accountName to peer else peer to accountName
     }
 
     private fun cleanWalletDetailMerchant(title: String, type: TransactionType): String {

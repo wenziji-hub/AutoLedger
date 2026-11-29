@@ -54,10 +54,10 @@ class AppDatabaseMigrationTest {
     }
 
     @Test
-    fun migrate1To2_keepsEveryTransactionBalanceRuleAndLog() = runBlocking<Unit> {
+    fun migrate1To3_keepsEveryTransactionBalanceRuleAndLog() = runBlocking<Unit> {
         val db = AppDatabase.buildDatabase(app)
         try {
-            // Every v1 field survives untouched and the new column back-fills with '' (TransactionEntity's default)
+            // Every v1 field survives untouched and the new columns back-fill with defaults
             assertEquals(V1_TRANSACTIONS, db.transactionDao().getAllOnce().sortedBy { it.id })
             // Exactly the user's accounts and balances: an upgrade must never re-run onCreate's default-account seeding
             assertEquals(V1_ACCOUNTS, db.accountDao().getAllOnce())
@@ -68,33 +68,78 @@ class AppDatabaseMigrationTest {
         }
 
         SQLiteDatabase.openDatabase(dbFile.path, null, SQLiteDatabase.OPEN_READWRITE).use { raw ->
-            assertEquals(2, raw.version)
+            assertEquals(3, raw.version)
+            val txCols = mutableMapOf<String, Pair<Int, String?>>()
             raw.rawQuery("PRAGMA table_info(transactions)", null).use { c ->
-                var originChannels: Pair<Int, String?>? = null
                 while (c.moveToNext()) {
-                    if (c.getString(c.getColumnIndexOrThrow("name")) == "originChannels") {
-                        originChannels = c.getInt(c.getColumnIndexOrThrow("notnull")) to
+                    txCols[c.getString(c.getColumnIndexOrThrow("name"))] =
+                        c.getInt(c.getColumnIndexOrThrow("notnull")) to c.getString(c.getColumnIndexOrThrow("dflt_value"))
+                }
+            }
+            assertEquals(1 to "''", txCols["originChannels"])
+            assertEquals(1 to "''", txCols["transferFromAccount"])
+            assertEquals(1 to "''", txCols["transferToAccount"])
+
+            var balanceAsOf: Pair<Int, String?>? = null
+            raw.rawQuery("PRAGMA table_info(accounts)", null).use { c ->
+                while (c.moveToNext()) {
+                    if (c.getString(c.getColumnIndexOrThrow("name")) == "balanceAsOfMillis") {
+                        balanceAsOf = c.getInt(c.getColumnIndexOrThrow("notnull")) to
                             c.getString(c.getColumnIndexOrThrow("dflt_value"))
                     }
                 }
-                // NOT NULL DEFAULT '' exactly as MIGRATION_1_2 declares it, matching @ColumnInfo(defaultValue = "")
-                assertEquals(1 to "''", originChannels)
             }
+            assertEquals(1 to "0", balanceAsOf)
         }
     }
 
     @Test
-    fun migratedRows_acceptOriginChannelsAndDeletedIdsAreNeverReused() = runBlocking<Unit> {
+    fun migrate2To3_preservesOriginChannelsAndAddsTransferLegsAndBalanceAsOf() = runBlocking<Unit> {
+        // Overwrite fixture with a genuine v2 database (v1.7.0 / v1.7.1)
+        SQLiteDatabase.openDatabase(dbFile.path, null, SQLiteDatabase.OPEN_READWRITE).use { raw ->
+            raw.execSQL("ALTER TABLE transactions ADD COLUMN originChannels TEXT NOT NULL DEFAULT ''")
+            raw.execSQL(
+                "UPDATE transactions SET originChannels = ? WHERE id = 1",
+                arrayOf<Any>(OriginChannels.walletNotif(WECHAT_PKG))
+            )
+            raw.version = 2
+        }
+
+        val db = AppDatabase.buildDatabase(app)
+        try {
+            val tx1 = checkNotNull(db.transactionDao().getById(1L))
+            assertEquals(OriginChannels.walletNotif(WECHAT_PKG), tx1.originChannels)
+            assertEquals("", tx1.transferFromAccount)
+            assertEquals("", tx1.transferToAccount)
+            assertEquals(0L, checkNotNull(db.accountDao().findByName("微信零钱")).balanceAsOfMillis)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun migratedRows_acceptOriginChannelsTransferLegsAndDeletedIdsAreNeverReused() = runBlocking<Unit> {
         val db = AppDatabase.buildDatabase(app)
         try {
             val dao = db.transactionDao()
 
-            // A trailing platform merging into a pre-upgrade transaction records its channels on the migrated row
+            // A trailing platform merging into a pre-upgrade transaction records its channels & legs on the migrated row
             val channels = setOf(OriginChannels.walletNotif(WECHAT_PKG), OriginChannels.BANK_SMS)
-            val enriched = checkNotNull(dao.getById(1L)).copy(originChannels = channels.joinToString(","))
+            val enriched = checkNotNull(dao.getById(1L)).copy(
+                originChannels = channels.joinToString(","),
+                transferFromAccount = "微信零钱",
+                transferToAccount = "银行储蓄卡"
+            )
             dao.update(enriched)
             assertEquals(enriched, dao.getById(1L))
             assertEquals(channels, dao.getById(1L)?.originChannelSet())
+
+            // Account balanceAsOfMillis updates cleanly via setBalance
+            val acc = checkNotNull(db.accountDao().findByName("微信零钱"))
+            db.accountDao().setBalance(acc.id, 99_900L, asOfMillis = T0 + 10 * MINUTE, now = T0 + 10 * MINUTE)
+            val updatedAcc = checkNotNull(db.accountDao().findByName("微信零钱"))
+            assertEquals(99_900L, updatedAcc.balanceCents)
+            assertEquals(T0 + 10 * MINUTE, updatedAcc.balanceAsOfMillis)
 
             // The in-place ALTER TABLE keeps AUTOINCREMENT state, so the id of the capture deleted before the upgrade
             // (still referenced by raw_capture_logs.linkedTransactionId) is never handed to a new transaction

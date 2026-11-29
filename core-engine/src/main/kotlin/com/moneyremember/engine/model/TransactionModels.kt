@@ -125,7 +125,13 @@ data class ParsedTransaction(
     val occurredAtMillis: Long,
     val confidence: Float = 0.9f,
     val rawSummary: String = "",
-    val originChannel: String = ""
+    val originChannel: String = "",
+    /**
+     * Own-account movement legs for [TransactionType.TRANSFER] (e.g. 微信零钱 -> 建设银行储蓄卡(1234) on a 零钱提现).
+     * Blank means "that side is unknown"; the money leaves [transferFromAccount] and arrives in [transferToAccount].
+     */
+    val transferFromAccount: String = "",
+    val transferToAccount: String = ""
 )
 
 data class CategoryRule(
@@ -147,7 +153,9 @@ data class ExistingRecordSnapshot(
     val balanceAfterCents: Long? = null,
     val occurredAtMillis: Long,
     val sources: Set<CaptureSource> = emptySet(),
-    val originChannels: Set<String> = emptySet()
+    val originChannels: Set<String> = emptySet(),
+    val transferFromAccount: String = "",
+    val transferToAccount: String = ""
 )
 
 sealed class DeduplicationDecision {
@@ -164,9 +172,10 @@ sealed class DeduplicationDecision {
         val reason: String,
         val mergedPlatform: PaymentPlatform? = null,
         val mergedType: TransactionType? = null,
-        val addedOriginChannel: String = ""
+        val addedOriginChannel: String = "",
+        val mergedTransferFromAccount: String = "",
+        val mergedTransferToAccount: String = ""
     ) : DeduplicationDecision()
-
     data class IgnoreDuplicate(
         val existingId: Long,
         val reason: String

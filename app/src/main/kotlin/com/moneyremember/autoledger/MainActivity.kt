@@ -109,18 +109,11 @@ class MainActivity : ComponentActivity() {
                 CaptureGuardService.start(this@MainActivity)
             }
             if (s.autoCaptureEnabled && ShizukuGuardManager.isWriteSecureSettingsGranted(this@MainActivity)) {
-                val needA11y = !AutoLedgerAccessibilityService.isConnected.value
-                val needNotif = !PaymentNotificationListenerService.isConnected.value
-                if (needA11y || needNotif) {
+                // Only re-ADD an accessibility entry that a HyperOS force-stop removed. The notification listener is no
+                // longer "cycled" here: that blanked the secure setting and made the 防漏 badge flip 未开启 -> 运行中.
+                if (!AutoLedgerAccessibilityService.isConnected.value) {
                     lifecycleScope.launch(Dispatchers.IO) {
-                        var restored = false
-                        if (needA11y) {
-                            restored = PermissionGuardHelper.tryAutoRestoreAccessibilityIfPermitted(this@MainActivity) || restored
-                        }
-                        if (needNotif) {
-                            restored = PermissionGuardHelper.tryAutoRestoreNotificationListenerIfPermitted(this@MainActivity) || restored
-                        }
-                        if (restored) {
+                        if (PermissionGuardHelper.tryAutoRestoreAccessibilityIfPermitted(this@MainActivity)) {
                             viewModel.refreshHealthStatus()
                         }
                     }

@@ -4,8 +4,9 @@ import com.moneyremember.engine.model.MoneyFormat
 
 object AmountExtractor {
 
+    // "余额为人民币401.15元" / "余额：人民币401.15" are balance clauses too; "余额宝" is a product name, not a balance.
     private val balanceClauseRegex = Regex(
-        """(?:当前|可用|活期|账户|卡内|账面)?余额(?:为|约|人民币|RMB|CNY)?[:：\s]*[¥￥]?\s*\d[\d,]*(?:\.\d{1,2})?\s*元?"""
+        """(?:当前|可用|活期|账户|卡内|账面|交易后)?余额(?!宝)(?:为|约)?[:：\s]*(?:人民币|RMB|CNY)?[:：\s]*[¥￥]?\s*\d[\d,]*(?:\.\d{1,2})?\s*元?"""
     )
 
     private val explicitCurrencyRegex = Regex(
@@ -21,7 +22,7 @@ object AmountExtractor {
     )
 
     private val keywordFollowedDecimalRegex = Regex(
-        """(?:收款|收钱|付款|支付|转账|到账|消费|扣款|支出|收入|退款|退还|金额)[:：\s]*(\d{1,3}(?:,\d{3})*\.\d{1,2}|\d+\.\d{1,2})"""
+        """(?:收款|收钱|付款|支付|转账|到账|消费|扣款|支出|收入|退款|退还|金额|存入|转入|入账|汇入|取款|转出|提现)[:：\s]*(\d{1,3}(?:,\d{3})*\.\d{1,2}|\d+\.\d{1,2})"""
     )
 
     private val standaloneAmountRegex = Regex(
@@ -29,7 +30,7 @@ object AmountExtractor {
     )
 
     private val balanceValueRegex = Regex(
-        """(?:当前|可用|活期|账户|卡内|账面)?余额(?:为|约|人民币|RMB|CNY)?[:：\s]*[¥￥]?\s*(\d[\d,]*(?:\.\d{1,2})?)\s*元?"""
+        """(?:当前|可用|活期|账户|卡内|账面|交易后)?余额(?!宝)(?:为|约)?[:：\s]*(?:人民币|RMB|CNY)?[:：\s]*[¥￥]?\s*(\d[\d,]*(?:\.\d{1,2})?)\s*元?"""
     )
 
     private val explicitKeywordTailRegex = Regex(
