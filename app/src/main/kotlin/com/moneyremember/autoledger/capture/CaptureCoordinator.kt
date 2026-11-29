@@ -7,6 +7,7 @@ import com.moneyremember.autoledger.data.repository.CapturePersistResult
 import com.moneyremember.autoledger.data.repository.LedgerRepository
 import com.moneyremember.autoledger.overlay.FloatingConfirmOverlay
 import com.moneyremember.engine.CaptureEngine
+import com.moneyremember.engine.dedup.HistoricalReentryPolicy
 import com.moneyremember.engine.dedup.IncomingNotificationPacket
 import com.moneyremember.engine.dedup.LiveCaptureSuppressionTracker
 import com.moneyremember.engine.dedup.NotificationEventDeduplicator
@@ -436,12 +437,13 @@ class CaptureCoordinator(
 
             // 3. Parse payment result / red packet detail / QR receipt / bill detail pages via pure Accessibility
             val customRules = repository.getCustomEngineRules()
-            val rawParsed = parseScreenWithReentryFallback(
+            val screenOutcome = parseScreenWithReentryFallback(
                 event = event,
                 activeChatPeer = activeChatPeer,
                 customRules = customRules,
                 captureSource = CaptureSource.ACCESSIBILITY
             )
+            val rawParsed = screenOutcome.parsed
             if (rawParsed == null) {
                 if (settings.debugVerboseCaptureLog || AccessibilityScreenParser.isPotentiallyPayScreen(event)) {
                     val clsShort = event.className.substringAfterLast('.').ifBlank { event.packageName }
@@ -449,7 +451,8 @@ class CaptureCoordinator(
                         source = CaptureSource.ACCESSIBILITY,
                         packageOrSender = clsShort,
                         rawText = event.screenTexts.take(24).joinToString(" | "),
-                        reason = if (settings.debugVerboseCaptureLog) "诊断模式 · 无障碍节点($clsShort)" else "无障碍节点未命中完成态或金额"
+                        reason = screenOutcome.skipReason
+                            ?: if (settings.debugVerboseCaptureLog) "诊断模式 · 无障碍节点($clsShort)" else "无障碍节点未命中完成态或金额"
                     )
                 }
                 return@launch
@@ -547,12 +550,13 @@ class CaptureCoordinator(
 
             // 4. Parse strictly verified payment completion screen (with deleted/missing transfer reentry support)
             val customRules = repository.getCustomEngineRules()
-            val rawParsed = parseScreenWithReentryFallback(
+            val screenOutcome = parseScreenWithReentryFallback(
                 event = ocrEvent,
                 activeChatPeer = activeChatPeer,
                 customRules = customRules,
                 captureSource = CaptureSource.OCR
             )
+            val rawParsed = screenOutcome.parsed
             if (rawParsed == null) {
                 if (settings.debugVerboseCaptureLog) {
                     val clsShort = activityClass.substringAfterLast('.').ifBlank { activityClass }
@@ -560,7 +564,8 @@ class CaptureCoordinator(
                         source = CaptureSource.OCR,
                         packageOrSender = clsShort,
                         rawText = ocrLines.take(20).joinToString(" | "),
-                        reason = "诊断模式 · Kinda加密页精准兜底未命中完成态($clsShort)"
+                        reason = screenOutcome.skipReason?.let { "$it($clsShort)" }
+                            ?: "诊断模式 · Kinda加密页精准兜底未命中完成态($clsShort)"
                     )
                 }
                 return@launch
@@ -683,28 +688,31 @@ class CaptureCoordinator(
         }
     }
 
+    /** A screen parse plus, when a recognised detail page was deliberately not recorded, the reason for the log. */
+    private data class ScreenParseOutcome(val parsed: ParsedTransaction?, val skipReason: String? = null)
+
     private suspend fun parseScreenWithReentryFallback(
         event: RawAccessibilityEvent,
         activeChatPeer: String,
         customRules: List<CategoryRule>,
         captureSource: CaptureSource
-    ): ParsedTransaction? {
+    ): ScreenParseOutcome {
         engine.parseAccessibility(event, customRules, captureSource, allowHistoricalReentry = false)?.let {
-            return it
+            return ScreenParseOutcome(it)
         }
-        if (event.packageName != AccessibilityScreenParser.PACKAGE_WECHAT) return null
+        if (event.packageName != AccessibilityScreenParser.PACKAGE_WECHAT) return ScreenParseOutcome(null)
         val clsSimple = event.className.substringAfterLast('.').lowercase()
         val isTransferOrBillDetail = (clsSimple.contains("remittance") && clsSimple.contains("detail")) ||
             clsSimple == "uipagefragmentactivity" ||
             clsSimple.contains("walletorderinfo")
-        if (!isTransferOrBillDetail) return null
+        if (!isTransferOrBillDetail) return ScreenParseOutcome(null)
 
         val reentryCandidate = engine.parseAccessibility(
             event = event,
             customRules = customRules,
             captureSource = captureSource,
             allowHistoricalReentry = true
-        ) ?: return null
+        ) ?: return ScreenParseOutcome(null)
 
         val previewEnriched = enrichWeChatPaymentResult(
             parsed = reentryCandidate,
@@ -715,27 +723,27 @@ class CaptureCoordinator(
             recordToChatTracker = false
         )
 
-        // 1. Explicitly deleted bill -> always allow re-recording regardless of transfer age or pending status!
-        if (deletedReentryTracker.matches(previewEnriched, event.timestampMillis)) {
-            return reentryCandidate
-        }
-
-        // 2. Fresh same-day (<= 12h) pending outgoing transfer on RemittanceDetailUI whose bill is NOT in SQLite
-        //    (e.g. missed earlier or user deleted it before restarting/updating the app) -> allow capturing!
-        val ageMs = event.timestampMillis - previewEnriched.occurredAtMillis
-        if (ageMs in -60_000L..(12 * 60 * 60 * 1000L)) {
-            val alreadyInDb = repository.hasMatchingTransaction(
+        // A bill the user just deleted may always be recorded again; otherwise a detail page up to 7 days old is
+        // back-filled only when SQLite has no matching bill (the old 12 h limit dropped refunds opened a day later).
+        // Back-filled history never moves today's balances: BalanceFreshness treats such captures as history.
+        val verdict = HistoricalReentryPolicy.decide(
+            deletedByUser = deletedReentryTracker.matches(previewEnriched, event.timestampMillis),
+            occurredAtMillis = previewEnriched.occurredAtMillis,
+            nowMillis = event.timestampMillis
+        ) {
+            repository.hasMatchingTransaction(
                 type = previewEnriched.type,
                 amountCents = previewEnriched.amountCents,
                 merchant = previewEnriched.merchant,
                 occurredAtMillis = previewEnriched.occurredAtMillis,
                 windowMillis = 120_000L
             )
-            if (!alreadyInDb) {
-                return reentryCandidate
-            }
         }
-        return null
+        return if (verdict.allowed) {
+            ScreenParseOutcome(reentryCandidate)
+        } else {
+            ScreenParseOutcome(null, verdict.skipReason)
+        }
     }
 
     private suspend fun shouldSuppressAlreadyRecordedRemittanceDetail(

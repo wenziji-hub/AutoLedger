@@ -110,8 +110,17 @@ interface AccountDao {
         asOfMillis: Long = System.currentTimeMillis(),
         now: Long = System.currentTimeMillis()
     )
-}
 
+    @Query("DELETE FROM accounts WHERE id IN (:ids)")
+    suspend fun deleteByIds(ids: List<Long>): Int
+
+    @Query("UPDATE accounts SET balanceCents = 0, balanceAsOfMillis = :asOfMillis, updatedAtMillis = :now WHERE id IN (:ids)")
+    suspend fun zeroBalancesByIds(
+        ids: List<Long>,
+        asOfMillis: Long = System.currentTimeMillis(),
+        now: Long = System.currentTimeMillis()
+    ): Int
+}
 @Dao
 interface CategoryRuleDao {
 

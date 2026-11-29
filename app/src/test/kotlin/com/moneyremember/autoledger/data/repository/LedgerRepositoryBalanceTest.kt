@@ -269,4 +269,41 @@ class LedgerRepositoryBalanceTest {
         repo.deleteTransaction(liveId)
         assertEquals(50_000L, checkNotNull(db.accountDao().findByName("微信零钱")).balanceCents)
     }
+
+    @Test
+    fun batchZeroAndDeleteAccounts_updatesOnlySelectedAndPreservesTransactions() = runBlocking {
+        repo.addAccount("微信零钱", PaymentPlatform.WECHAT, 50_000L, isCredit = false)
+        repo.addAccount("支付宝余额", PaymentPlatform.ALIPAY, 30_000L, isCredit = false)
+        repo.addAccount("招行信用卡", PaymentPlatform.BANK_CARD, -12_000L, isCredit = true)
+
+        val wx = checkNotNull(db.accountDao().findByName("微信零钱"))
+        val ali = checkNotNull(db.accountDao().findByName("支付宝余额"))
+        val card = checkNotNull(db.accountDao().findByName("招行信用卡"))
+
+        val txId = repo.addManualTransaction(
+            amountCents = 1_000L,
+            type = TransactionType.EXPENSE,
+            merchant = "早餐",
+            category = "餐饮美食",
+            accountName = "微信零钱",
+            note = ""
+        )
+
+        // Batch zero resets selected accounts to 0 and advances balanceAsOfMillis, leaving unselected intact
+        val zeroed = repo.zeroAccountBalancesBatch(setOf(wx.id, card.id))
+        assertEquals(2, zeroed)
+        val wxAfterZero = checkNotNull(db.accountDao().findByName("微信零钱"))
+        val cardAfterZero = checkNotNull(db.accountDao().findByName("招行信用卡"))
+        val aliAfterZero = checkNotNull(db.accountDao().findByName("支付宝余额"))
+        assertEquals(0L, wxAfterZero.balanceCents)
+        assertTrue(wxAfterZero.balanceAsOfMillis > 0L)
+        assertEquals(0L, cardAfterZero.balanceCents)
+        assertEquals(30_000L, aliAfterZero.balanceCents)
+
+        // Batch delete removes selected accounts without touching existing transactions
+        val deleted = repo.deleteAccountsBatch(setOf(wx.id, card.id))
+        assertEquals(2, deleted)
+        assertEquals(listOf("支付宝余额"), db.accountDao().getAllOnce().map { it.name })
+        assertEquals(txId, checkNotNull(db.transactionDao().getById(txId)).id)
+    }
 }

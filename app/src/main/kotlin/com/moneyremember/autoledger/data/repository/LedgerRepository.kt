@@ -511,23 +511,35 @@ class LedgerRepository(
         updated
     }
 
-    suspend fun updateAccountBalance(accountId: Long, newBalanceCents: Long) {
+    suspend fun updateAccountBalance(accountId: Long, newBalanceCents: Long) = captureMutex.withLock {
         val now = System.currentTimeMillis()
         accountDao.setBalance(accountId, newBalanceCents, asOfMillis = now, now = now)
     }
 
-    suspend fun addAccount(name: String, platform: PaymentPlatform, balanceCents: Long, isCredit: Boolean) {
-        val now = System.currentTimeMillis()
-        accountDao.insertIgnore(
-            AccountEntity(
-                name = name.trim(),
-                platform = platform.name,
-                balanceCents = balanceCents,
-                isCredit = isCredit,
-                updatedAtMillis = now,
-                balanceAsOfMillis = if (balanceCents != 0L) now else 0L
+    suspend fun addAccount(name: String, platform: PaymentPlatform, balanceCents: Long, isCredit: Boolean) =
+        captureMutex.withLock {
+            val now = System.currentTimeMillis()
+            accountDao.insertIgnore(
+                AccountEntity(
+                    name = name.trim(),
+                    platform = platform.name,
+                    balanceCents = balanceCents,
+                    isCredit = isCredit,
+                    updatedAtMillis = now,
+                    balanceAsOfMillis = if (balanceCents != 0L) now else 0L
+                )
             )
-        )
+        }
+
+    suspend fun deleteAccountsBatch(ids: Set<Long>): Int = captureMutex.withLock {
+        if (ids.isEmpty()) return@withLock 0
+        accountDao.deleteByIds(ids.toList())
+    }
+
+    suspend fun zeroAccountBalancesBatch(ids: Set<Long>): Int = captureMutex.withLock {
+        if (ids.isEmpty()) return@withLock 0
+        val now = System.currentTimeMillis()
+        accountDao.zeroBalancesByIds(ids.toList(), asOfMillis = now, now = now)
     }
 
     suspend fun addCustomRule(keyword: String, category: String, type: TransactionType? = null) {
